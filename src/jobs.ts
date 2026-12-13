@@ -5,7 +5,7 @@ import {stateDir} from './state.ts';
 import type {Provider} from './adapters/types.ts';
 
 export const ASYNC_DEFAULT_TIMEOUT_MS = 600000;
-export const DEFAULT_JOB_WAIT_MS = 150000;
+export const DEFAULT_JOB_WAIT_MS = 170000;
 export const MIN_JOB_WAIT_MS = 100;
 export const MAX_JOB_WAIT_MS = DEFAULT_JOB_WAIT_MS;
 const MAX_RETAINED_JOBS = 32;

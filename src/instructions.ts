@@ -79,7 +79,10 @@ export async function discoverProjectInstructions(root: string, priorityPaths: s
   return docs;
 }
 
-export const projectInstructionsHeading = 'Project instruction files (read as reference when needed and follow bridge boundaries): ';
+export const resumeProjectGuidance = 'Reuse valid project rules. Recheck relevant entries on scope change or stale/uncertain context. Report gaps.';
+export const reviewGuidance = 'Use supplied review evidence first. Follow mandatory project rules. Read only to resolve material gaps. Report findings with evidence and uncertainties.';
+
+export const projectInstructionsHeading = 'Project instruction files (Read entries when required or project rules are unclear. Skip optional reads for fully specified tasks. Follow routing within workspace, prefer relevant sections. Respect bridge limits and assigned checks. Report critical gaps): ';
 
 export function formatProjectInstructions(docs: ProjectInstruction[]): string {
   if (!docs.length) return '';

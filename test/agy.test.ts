@@ -26,7 +26,9 @@ const envelope = () => ({conversation_id:randomUUID(),status:'SUCCESS',response:
 test('agy protocol preserves structured outcome and treats denials and empty replies as incomplete',() => {
   const good = envelope();
   assert.equal(parseAgy(stream(good)).answer,body.answer);
-  assert.equal(parseAgy(stream({...good,structured_output:{...body,summary:'Short handoff'}})).answer,'Short handoff');
+  const withSummary = stream({...good,structured_output:{...body,summary:'Short handoff'}});
+  assert.equal(parseAgy(withSummary).answer,body.answer);
+  assert.equal(parseAgy(stream({...good,structured_output:{...body,answer:'',summary:'legacy'}})).status,'empty_response');
   assert.equal(parseAgy(stream({...good,structured_output:undefined,response:good.response+'\n'+good.response})).answer,body.answer);
   const other = {...body,taskStatus:'blocked',answer:'Different final response {with braces}'};
   assert.equal(parseAgy(stream({...good,structured_output:undefined,response:'```json\n'+good.response+'\n```\n'+JSON.stringify(other)})).status,'partial');
@@ -138,6 +140,10 @@ test('reverse delegate uses a read-only profile, isolated bindings, scoped overr
   const [firstPrompt,nextPrompt] = prompts;
   const projectDocs = firstPrompt.match(/^Project instruction files .*?: (\[.*\])$/m);
   assert.ok(projectDocs);
+  assert.match(firstPrompt,/complete answer, testsRun and untested/);
+  assert.match(firstPrompt,/Resolve ambiguity from relevant sources.*critical gaps rather than guessing/);
+  assert.match(firstPrompt,/Read entries when required or project rules are unclear.*Skip optional reads for fully specified tasks.*Follow routing within workspace.*relevant sections.*bridge limits/);
+  assert.match(nextPrompt,/Reuse valid project rules.*Recheck relevant entries.*scope change/);
   const canonicalProjectDoc = await fs.realpath(projectDoc);
   assert.ok(JSON.parse(projectDocs[1]).some((entry: string) => entry.startsWith(canonicalProjectDoc+' (')));
   assert.doesNotMatch(firstPrompt,/PROJECT RULE SECRET BODY/);
@@ -297,6 +303,8 @@ test('ask_agy supports scratch and workspace write modes with consent, and agy-a
   });
   t.after(() => acp.close());
   const acpRt = {state, scratch, adapter: acp, config: {agyAdapter: 'acp' as const}};
+  const textResult = await delegate({input:'WITH_SUMMARY',ephemeral:true},undefined,acpRt,'agy');
+  assert.match(textResult.answer, /^mode=plan/);
   const acpConv = randomUUID();
   const validWrite = await delegate({
     projectDir: project, conversationId: acpConv, input: 'TRY_VALID_WRITE', mode: 'implement', allowWrite: true, writeTarget: 'workspace',

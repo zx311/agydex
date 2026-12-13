@@ -102,9 +102,8 @@ export function parse(result) {
     if (!['completed','partial','blocked'].includes(body.taskStatus) || typeof body.answer!=='string' ||
         !Array.isArray(body.testsRun) || !body.testsRun.every(item => typeof item === 'string') ||
         !Array.isArray(body.untested) || !body.untested.every(item => typeof item === 'string')) throw Error();
-    const handoff = typeof body.summary === 'string' && body.summary.trim() ? body.summary : body.answer;
     const status = body.taskStatus === 'completed' ? 'ok' : body.taskStatus;
-    if (status === 'ok' && !handoff.trim()) return {status:'empty_response',sessionId,commands,answer:'',...(tokenUsage ? {tokenUsage} : {})};
-    return {status,sessionId,...(tokenUsage ? {tokenUsage} : {}),answer:handoff,testsRun:body.testsRun,untested:body.untested,commands};
+    if (status === 'ok' && !body.answer.trim()) return {status:'empty_response',sessionId,commands,answer:'',...(tokenUsage ? {tokenUsage} : {})};
+    return {status,sessionId,...(tokenUsage ? {tokenUsage} : {}),answer:body.answer,testsRun:body.testsRun,untested:body.untested,commands};
   } catch {return {status:'protocol_error',sessionId,commands,answer:'',...(tokenUsage ? {tokenUsage} : {})}}
 }

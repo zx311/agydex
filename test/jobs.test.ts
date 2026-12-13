@@ -27,15 +27,21 @@ test('all delegation tools advertise and enforce prompt and path limits before d
     };
     const hostInstructions = (await rpc('initialize',{})).result.instructions;
     assert.match(hostInstructions,/1:1 host-to-child binding/);
-    assert.match(hostInstructions,/natural-language request into a brief yourself/);
-    const budget = /Before drafting input, budget 3000 Unicode code points.*4000/;
-    assert.match(hostInstructions,budget);
-    assert.match(hostInstructions,/one owner per deliverable and check/);
-    assert.match(hostInstructions,/independent deliverables/);
-    assert.match(hostInstructions,/tightly scoped/);
-    assert.match(hostInstructions,/runnable in the child's sandbox/);
-    assert.match(hostInstructions,/prefer git diff/);
-    assert.match(hostInstructions,/before starting the next step/);
+    assert.match(hostInstructions,/Never borrow IDs.*explicit user requests permit newSession/);
+    assert.match(hostInstructions,/latest delegation and role choices, including corrections.*Skip cost estimates/);
+    assert.doesNotMatch(hostInstructions,/work solo unless|BOTH sides likely save|Reassess before corrections/);
+    assert.match(hostInstructions,/Check completeness and ambiguity.*Scale detail to complexity for first-pass accuracy/);
+    assert.match(hostInstructions,/Derive authorized briefs yourself.*one owner per deliverable and check.*host-only checks local/);
+    assert.match(hostInstructions,/Budget 3000 Unicode code points.*4000.*only redundancy.*No cumulative cap/);
+    assert.match(hostInstructions,/deltas only with valid same-child context.*restoring missing/);
+    assert.match(hostInstructions,/fewest safe steps.*independent deliverables.*only if still over limit or unsafe/);
+    assert.match(hostInstructions,/Reuse verified deliverables.*one step report once.*post a plan.*delegate serially.*before each next step.*key outcomes, checks and gaps only/);
+    assert.match(hostInstructions,/Use returned progress directly.*Skip routine per-step audits, logs, retests and fixes/);
+    assert.match(hostInstructions,/explicit failures, blockers, serious errors, hard constraint violations or safety risks immediately.*Pause affected steps only/);
+    assert.match(hostInstructions,/At completion verify combined results against original requirements.*existing evidence.*Batch remaining fixes and verify them/);
+    assert.doesNotMatch(hostInstructions,/Check even ok|prefer the original child|two consecutive fixes/);
+    assert.match(hostInstructions,/read-only scope and independent review.*terminal quota take over per returned hostGuidance/);
+    assert.doesNotMatch(hostInstructions,/Do not blindly retry/);
     const listed = (await rpc('tools/list',{})).result.tools;
     const names = client === 'antigravity' ? ['ask_codex','review_codex'] : ['ask_agy'];
     for (const name of names) {
@@ -47,9 +53,17 @@ test('all delegation tools advertise and enforce prompt and path limits before d
       assert.ok(tool.inputSchema.required.includes('conversationId'));
       const properties = tool.inputSchema.properties;
       assert.equal(properties.conversationId.format,'uuid');
-      assert.match(properties.requestKey.description,/distinct UUID.*each authorized step/);
+      assert.match(properties.conversationId.description,/Never share across chats/);
+      assert.match(properties.newSession.description,/explicit/);
+      assert.match(properties.ephemeral.description,/explicit/);
+      assert.doesNotMatch(properties.input.description,/Stage independent deliverables/);
+      assert.match(properties.requestKey.description,/distinct UUID.*each authorized step or correction/);
       assert.equal(properties.paths.maxItems,5);
+      assert.match(properties.paths.description,/Omit auto-discovered rule files unless they are task targets/);
+      assert.match(hostInstructions,/Summarize essential approved constraints.*discovery is off.*scratch/);
+      assert.equal(properties.initialWaitMs.maximum,170000);
       assert.equal(properties.input.maxLength,4000);
+      assert.match(properties.input.description,/3000.*goal, scope.*constraints, key examples, acceptance and sandbox-only checks/);
       for (const async of [false,true]) {
         const convId = randomUUID();
         const missingConv = (await rpc('tools/call',{name,arguments:{requestKey:randomUUID(),input:'Read only',projectDir:state,async}})).error;
@@ -60,7 +74,7 @@ test('all delegation tools advertise and enforce prompt and path limits before d
         const longInput = {...args,input:'查'.repeat(4001),paths:paths.slice(0,5)};
         const rejected = (await rpc('tools/call',{name,arguments:longInput})).error;
         assert.equal(rejected.message,'input_too_long');
-        assert.match(rejected.data.hint,/3000.*shorten.*split/);
+        assert.match(rejected.data.hint,/3000.*shorten only redundant text.*acceptance checks.*split/);
         assert.equal(calls.length,0);
       }
     }
@@ -68,8 +82,59 @@ test('all delegation tools advertise and enforce prompt and path limits before d
   assert.deepEqual(await fs.readdir(state),[]);
 });
 
+test('all delegation routes distinguish quota, recovery and explicit corrections', async t => {
+  const state = await fs.mkdtemp(path.join(os.tmpdir(),'bridge-quota-'));
+  t.after(() => fs.rm(state,{recursive:true,force:true}));
+  for (const name of ['ask_codex','review_codex','ask_agy']) {
+    const input = new PassThrough(), output = new PassThrough();
+    t.after(() => {input.end(); output.end();});
+    const reverse = name === 'ask_agy';
+    const calls: Array<{conversationId?:string;input:string}> = [];
+    serve(input,output,async request => {
+      calls.push(request);
+      return {status:request.input === 'Read only' ? 'quota' : 'ok',dispatched:true};
+    },
+      undefined,reverse ? 'codex' : 'antigravity',state,{autoOpenDashboard:'off'});
+    const responses = createInterface({input:output})[Symbol.asyncIterator]();
+    let id = 0;
+    const call = async (name,args) => {
+      input.write(JSON.stringify({jsonrpc:'2.0',id:++id,method:'tools/call',params:{name,arguments:args}})+'\n');
+      const reply = JSON.parse((await responses.next()).value);
+      assert.ifError(reply.error);
+      return JSON.parse(reply.result.content[0].text);
+    };
+    for (const async of [false,true]) {
+      const args = {input:'Read only',conversationId:randomUUID(),requestKey:randomUUID(),async};
+      const receipt = await call(name,args);
+      if (async) assert.equal(receipt.status,'done');
+      const result = async ? receipt.result : receipt;
+      assert.equal(result.status,'quota');
+      assert.match(result.hostGuidance,/take over within existing authorization.*preserve valid work.*read-only/);
+    }
+    for (const async of [false,true]) {
+      const original = {input:'Review A and B',conversationId:randomUUID(),requestKey:randomUUID(),async};
+      const submit = async args => {
+        const receipt = await call(name,args);
+        return receipt.status === 'running' ? await call(reverse ? 'agy_job' : 'codex_job',{action:'join',jobId:receipt.jobId}) : receipt;
+      };
+      const first = await submit(original);
+      assert.equal((first.result ?? first).status,'ok');
+      assert.equal((await submit(original)).jobId,first.jobId);
+      const correction = {...original,input:'B was omitted. Review B only.'};
+      assert.equal((await submit(correction)).status,'request_key_conflict');
+      const fixed = await submit({...correction,requestKey:randomUUID()});
+      assert.equal((fixed.result ?? fixed).status,'ok');
+      assert.notEqual(first.jobId,fixed.jobId);
+      assert.deepEqual(calls.filter(c => c.conversationId === original.conversationId).map(c => c.input),
+        [original.input,correction.input]);
+    }
+    assert.equal(calls.length,6);
+  }
+});
+
 test('validateJobRequest enforces action, UUID jobId, and bounded waitMs', () => {
   const id = randomUUID();
+  assert.equal(validateJobRequest({action:'wait',jobId:id,waitMs:170000}).waitMs,170000);
   assert.deepEqual(validateJobRequest({action: 'list'}), {action: 'list'});
   assert.deepEqual(validateJobRequest({action: 'status', jobId: id}), {action: 'status', jobId: id});
   assert.deepEqual(validateJobRequest({action: 'wait', jobId: id, waitMs: 500}), {action: 'wait', jobId: id, waitMs: 500});
@@ -77,7 +142,7 @@ test('validateJobRequest enforces action, UUID jobId, and bounded waitMs', () =>
   for (const bad of [
     null, [], {}, {action: 'bogus'}, {action: 'list', jobId: id}, {action: 'status'},
     {action: 'status', jobId: 'not-a-uuid'}, {action: 'status', jobId: id, waitMs: 500},
-    {action: 'wait', jobId: id, waitMs: 50}, {action: 'wait', jobId: id, waitMs: 150001},
+    {action: 'wait', jobId: id, waitMs: 50}, {action: 'wait', jobId: id, waitMs: 170001},
     {action: 'cancel', jobId: id, extra: 1}
   ]) {
     assert.throws(() => validateJobRequest(bad));
@@ -92,8 +157,8 @@ test('first accepted project delegation offers one authenticated dashboard link 
     {client:'antigravity', name:'ask_codex', async:true},
     {client:'antigravity', name:'review_codex', async:true}
   ] as const;
-  for (const {client,name,async} of cases) {
-    await t.test(`${name} ${async ? 'background' : 'synchronous'}`, async t => {
+  for (const {client,name,async} of cases) for (const immediate of async ? [false,true] : [false]) {
+    await t.test(`${name} ${immediate ? 'immediate' : async ? 'inline' : 'synchronous'}`, async t => {
       const state = await fs.mkdtemp(path.join(os.tmpdir(),'bridge-launch-'));
       const input = new PassThrough(), output = new PassThrough();
       const finish = Promise.withResolvers<void>();
@@ -105,7 +170,7 @@ test('first accepted project delegation offers one authenticated dashboard link 
       });
       serve(input,output,async request => {
         if (request.input === 'failed') return {status:'local_error'};
-        if (async && request.input === 'project') await finish.promise;
+        if (immediate && request.input === 'project') await finish.promise;
         return {status:'ok'};
       },undefined,client,state);
       const responses = createInterface({input:output})[Symbol.asyncIterator]();
@@ -124,9 +189,10 @@ test('first accepted project delegation offers one authenticated dashboard link 
       assert.equal(failed.status,'local_error');
       assert.equal(failed.dashboard,undefined);
 
-      const args = {...project,input:'project',requestKey:randomUUID(),async};
+      const args = {...project,input:'project',requestKey:randomUUID(),async,...(immediate ? {initialWaitMs:0} : {})};
       const first = await call(name,args);
-      assert.equal(first.status,async ? 'running' : 'ok');
+      assert.equal(first.status,immediate ? 'running' : async ? 'done' : 'ok');
+      if (async && !immediate) assert.equal(first.result.status,'ok');
       const url = new URL(first.dashboard.url);
       assert.equal(url.hostname,'127.0.0.1');
       assert.equal(url.pathname,dashboardPath);
@@ -160,6 +226,109 @@ test('first accepted project delegation offers one authenticated dashboard link 
   }
 });
 
+test('inline async waits use one job across RPC boundaries and return early on completion', async t => {
+  const state = await fs.mkdtemp(path.join(os.tmpdir(),'bridge-inline-'));
+  t.after(() => fs.rm(state,{recursive:true,force:true}));
+  t.mock.timers.enable({apis:['setTimeout','Date'],now:Date.now()});
+  const flush = () => new Promise<void>(resolve => setImmediate(resolve));
+  for (const name of ['ask_codex','review_codex','ask_agy']) {
+    const reverse = name === 'ask_agy';
+    const input = new PassThrough(), output = new PassThrough();
+    const replies = new Map<number,any>();
+    createInterface({input:output}).on('line',line => {
+      const msg = JSON.parse(line);
+      replies.set(msg.id,msg);
+    });
+    const requests: any[] = [];
+    let release = Promise.withResolvers<void>();
+    serve(input,output,async (request,signal) => {
+      requests.push({request,signal});
+      await release.promise;
+      return {status:'ok',answer:'complete'};
+    },undefined,reverse ? 'codex' : 'antigravity',state,{autoOpenDashboard:'off'});
+    let serial = 0;
+    const send = (tool,args) => {
+      const id = ++serial;
+      input.write(JSON.stringify({jsonrpc:'2.0',id,method:'tools/call',params:{name:tool,arguments:args}})+'\n');
+      return id;
+    };
+    const result = id => JSON.parse(replies.get(id).result.content[0].text);
+    const args = {conversationId:randomUUID(),requestKey:randomUUID(),input:'fixture',async:true};
+    for (const invalid of [-1,1,99,170001,100.1,'100',null]) {
+      const id = send(name,{...args,initialWaitMs:invalid});
+      await flush();
+      assert.equal(replies.get(id).error.code,-32602);
+    }
+    const sync = send(name,{...args,async:false,initialWaitMs:0});
+    await flush();
+    assert.equal(replies.get(sync).error.code,-32602);
+    assert.equal(requests.length,0);
+    const first = send(name,args);
+    await flush();
+    assert.equal(requests.length,1);
+    assert.equal(requests[0].request.timeoutMs,600000);
+    t.mock.timers.tick(169999);
+    await flush();
+    assert.ok(!replies.has(first));
+    t.mock.timers.tick(1);
+    await flush();
+    let last = first;
+    if (!reverse) {
+      const running = result(first);
+      assert.equal(running.status,'running');
+      assert.equal(running.jobId,args.requestKey);
+      assert.equal(running.nextAction.arguments.waitMs,170000);
+      last = send(running.nextAction.tool,running.nextAction.arguments);
+      await flush();
+    }
+    t.mock.timers.tick(169999);
+    await flush();
+    assert.ok(!replies.has(last));
+    t.mock.timers.tick(1);
+    await flush();
+    if (!reverse) {
+      const running = result(last);
+      assert.equal(running.status,'running');
+      last = send(running.nextAction.tool,running.nextAction.arguments);
+      await flush();
+    }
+    t.mock.timers.tick(10000);
+    await flush();
+    assert.ok(!replies.has(last));
+    release.resolve();
+    await flush();
+    assert.equal(result(last).status,'done');
+    assert.equal(result(last).result.answer,'complete');
+    assert.equal(result(last).elapsedMs,350000);
+    assert.equal(requests.length,1);
+
+    release = Promise.withResolvers<void>();
+    const next = {...args,requestKey:randomUUID(),ephemeral:true};
+    const bounded = send(name,{...next,initialWaitMs:100});
+    await flush();
+    assert.ok(!replies.has(bounded));
+    assert.ok(!('initialWaitMs' in requests[1].request));
+    t.mock.timers.tick(100);
+    await flush();
+    assert.equal(result(bounded).status,'running');
+    const pending = send(name,next);
+    await flush();
+    input.write(JSON.stringify({jsonrpc:'2.0',method:'notifications/cancelled',params:{requestId:pending}})+'\n');
+    await flush();
+    assert.equal(result(pending).status,'running');
+    assert.equal(requests[1].signal.aborted,false);
+    const resumed = send(name,{...next,initialWaitMs:170000});
+    await flush();
+    release.resolve();
+    await flush();
+    assert.equal(result(resumed).result.answer,'complete');
+    assert.equal(requests.length,2);
+    input.end();
+    await flush();
+    output.end();
+  }
+});
+
 test('MCP async jobs support bounded wait, non-destructive wait cancel, job cancel, and clean shutdown', async t => {
   const receipts = await fs.mkdtemp(path.join(os.tmpdir(),'bridge-jobs-'));
   t.after(()=>fs.rm(receipts,{recursive:true,force:true}));
@@ -185,11 +354,11 @@ test('MCP async jobs support bounded wait, non-destructive wait cancel, job canc
   assert.equal(JSON.parse(consent.result.content[0].text).status, 'write_consent_required');
 
   // Start async job -> immediate running handle with 600s default timeout
-  send(3, 'tools/call', {name: 'ask_codex', arguments: {requestKey:randomUUID(),conversationId:convId,input: 'job-one', mode: 'analyze', async: true}});
+  send(3, 'tools/call', {name: 'ask_codex', arguments: {requestKey:randomUUID(),conversationId:convId,input: 'job-one', mode: 'analyze', async: true, initialWaitMs:0}});
   const started = JSON.parse((await read()).result.content[0].text);
   assert.equal(started.status, 'running');
   assert.equal(started.timeoutMs, ASYNC_DEFAULT_TIMEOUT_MS);
-  assert.deepEqual(started.nextAction,{tool:'codex_job',arguments:{action:'wait',jobId:started.jobId,waitMs:150000}});
+  assert.deepEqual(started.nextAction,{tool:'codex_job',arguments:{action:'wait',jobId:started.jobId,waitMs:170000}});
   assert.equal(pending.get('job-one')?.req.timeoutMs, ASYNC_DEFAULT_TIMEOUT_MS);
   assert.equal('async' in pending.get('job-one')?.req, false);
 
@@ -229,7 +398,7 @@ test('MCP async jobs support bounded wait, non-destructive wait cancel, job canc
   assert.equal(JSON.parse(missing.result.content[0].text).status, 'job_not_found');
 
   // Cancel running job via codex_job(action: 'cancel')
-  send(9, 'tools/call', {name: 'ask_codex', arguments: {requestKey:randomUUID(),conversationId:convId,input: 'job-two', async: true, timeoutMs: 30000}});
+  send(9, 'tools/call', {name: 'ask_codex', arguments: {requestKey:randomUUID(),conversationId:convId,input: 'job-two', async: true, initialWaitMs:0, timeoutMs: 30000}});
   const second = JSON.parse((await read()).result.content[0].text);
   send(10, 'tools/call', {name: 'codex_job', arguments: {action: 'cancel', jobId: second.jobId}});
   const cancelled = JSON.parse((await read()).result.content[0].text);
@@ -238,7 +407,7 @@ test('MCP async jobs support bounded wait, non-destructive wait cancel, job canc
   assert.equal(cancelled.result.status, 'cancelled');
 
   // Closing MCP transport aborts any still-running background job
-  send(11, 'tools/call', {name: 'ask_codex', arguments: {requestKey:randomUUID(),conversationId:convId,input: 'job-three', async: true}});
+  send(11, 'tools/call', {name: 'ask_codex', arguments: {requestKey:randomUUID(),conversationId:convId,input: 'job-three', async: true, initialWaitMs:0}});
   await read();
   assert.equal(pending.get('job-three')?.signal.aborted, false);
   input.end();
@@ -258,7 +427,7 @@ test('Codex MCP surface supports symmetric ask_agy async jobs via agy_job', asyn
     input.write(JSON.stringify({jsonrpc: '2.0', id, method, params}) + '\n');
   const read = async () => JSON.parse((await responses.next()).value);
 
-  send(1, 'tools/call', {name: 'ask_agy', arguments: {requestKey:randomUUID(),conversationId:randomUUID(),input: 'analyze module', async: true}});
+  send(1, 'tools/call', {name: 'ask_agy', arguments: {requestKey:randomUUID(),conversationId:randomUUID(),input: 'analyze module', async: true, initialWaitMs:0}});
   const started = JSON.parse((await read()).result.content[0].text);
   assert.equal(started.status, 'running');
   assert.equal(started.provider, 'agy');

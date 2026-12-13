@@ -27,11 +27,10 @@ function parseAcpOutcome(raw: string) {
       if (['completed', 'partial', 'blocked'].includes(body?.taskStatus) && typeof body.answer === 'string' &&
           Array.isArray(body.testsRun) && body.testsRun.every(item => typeof item === 'string') &&
           Array.isArray(body.untested) && body.untested.every(item => typeof item === 'string')) {
-        const handoff = typeof body.summary === 'string' && body.summary.trim() ? body.summary : body.answer;
         const status = body.taskStatus === 'completed' ? 'ok' : body.taskStatus;
         return {
-          status: status === 'ok' && !handoff.trim() ? 'empty_response' : status,
-          answer: handoff,
+          status: status === 'ok' && !body.answer.trim() ? 'empty_response' : status,
+          answer: body.answer,
           testsRun: body.testsRun,
           untested: body.untested
         };
@@ -270,7 +269,7 @@ export class AgyAcpAdapter implements BridgeAdapter {
         const hello = await client.request('initialize', {
           protocolVersion: 1,
           clientCapabilities: {fs: {readTextFile: false, writeTextFile: false}, terminal: false},
-          clientInfo: {name: 'agydex', version: '0.2.0'}
+          clientInfo: {name: 'agydex', version: '0.2.1'}
         });
         if (typeof hello?.agentInfo?.name !== 'string') throw Error('agy_acp_unavailable');
         this.supportsLoad = !!(hello?.agentCapabilities?.loadSession || hello?.agentCapabilities?.sessionCapabilities?.load);
@@ -342,7 +341,7 @@ export class AgyAcpAdapter implements BridgeAdapter {
         const fullPrompt = request.sessionId ? prompt : [
           root ? 'Authorized project root (absolute path): ' + JSON.stringify(root) + '.' : 'This request has no project directory. Answer using the conversation only.',
           prompt,
-          'Return one JSON object with taskStatus (completed, partial or blocked), answer, optional summary (only when answer is long), testsRun and untested.'
+          'Return one JSON object with taskStatus (completed, partial or blocked), answer, testsRun and untested.'
         ].join('\n\n');
 
         submitted = true;

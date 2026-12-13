@@ -61,7 +61,7 @@ readline.createInterface({input:process.stdin}).on('line',line => {
     }
     reply({turn:{id:turnId}});
     if (input.includes('two-commands') || input.includes('wait-for-abort')) return;
-    const text = JSON.stringify({taskStatus:'completed',answer:'offline result',testsRun:[],untested:[]});
+    const text = JSON.stringify({taskStatus:'completed',answer:'offline result',summary:'short report',testsRun:[],untested:[]});
     event('item/completed',{...ids,item:{type:'agentMessage',text}});
     return event('turn/completed',{threadId,turn:{id:turnId,status:'completed'}});
   }

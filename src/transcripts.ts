@@ -4,6 +4,7 @@ import {createReadStream, type Stats} from 'node:fs';
 import {createInterface} from 'node:readline';
 import * as fs from 'node:fs/promises';
 import {readActiveRuns, readBindings, stateDir, type ActiveRun, type Binding} from './state.ts';
+import {resumeProjectGuidance, reviewGuidance} from './instructions.ts';
 import {modes} from './adapters/types.ts';
 
 const uuidPattern = /^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i;
@@ -235,10 +236,13 @@ function parseBridgeUserPrompt(raw: string): {role: 'user' | 'system'; text: str
       continue;
     }
     if (/^This request has no project directory\./.test(block)) continue;
+    if (block === resumeProjectGuidance || block === reviewGuidance ||
+        block === 'After applicable project guidance, use supplied review evidence first. Read only to resolve material gaps. Report findings with evidence and uncertainties.' ||
+        block === 'Reuse valid project rules. If scope changes or context is missing, stale or uncertain, recheck applicable entries and only relevant linked docs within bridge boundaries. Report critical gaps.') continue;
     if (block === 'Use supplied evidence first. Read only to resolve material gaps. Report findings with evidence and uncertainties.') continue;
     if (/^(?:Return one JSON object with taskStatus|Use the native finish tool once with the requested structured outcome)/.test(block)) continue;
     if (/^Act as (?:one external (?:Codex )?agent|a single external subagent)\./.test(block)) continue;
-    if (/^Verification: (?:Do not run tests in read-only modes\.|Run only targeted regression checks for changed behavior\.)/.test(block)) continue;
+    if (/^Verification: (?:Do not run tests in read-only modes\.|Run only targeted regression checks for changed behavior(?:\.| as assigned by the host\.))/.test(block)) continue;
 
     if (/^Git changes since previous turn:\s*/.test(block)) {
       meta.gitDelta = block.replace(/^Git changes since previous turn:\s*/, '').trim();

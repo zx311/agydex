@@ -218,10 +218,9 @@ export class AppServerAdapter implements CodexAdapter {
         if (!['completed','partial','blocked'].includes(body?.taskStatus) || typeof body.answer !== 'string' ||
             !Array.isArray(body.testsRun) || !body.testsRun.every(item => typeof item === 'string') ||
             !Array.isArray(body.untested) || !body.untested.every(item => typeof item === 'string')) throw Error('protocol_error');
-        const handoff = typeof body.summary === 'string' && body.summary.trim() ? body.summary : body.answer;
         const status = body.taskStatus === 'completed' ? 'ok' : body.taskStatus;
-        if (status === 'ok' && !handoff.trim()) return {...common,status:'empty_response',answer:''};
-        return {...common,status,answer:handoff,testsRun:body.testsRun,untested:body.untested};
+        if (status === 'ok' && !body.answer.trim()) return {...common,status:'empty_response',answer:''};
+        return {...common,status,answer:body.answer,testsRun:body.testsRun,untested:body.untested};
       },interrupt);
     } catch (error) {
       if (submitted && threadId && error.message === 'timed_out') return {status:'timed_out',sessionId:threadId,tokenUsage,commands};

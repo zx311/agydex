@@ -1,149 +1,135 @@
 # AgyDex
 
-**English** | [中文](README.zh-CN.md)
+**中文** · [English](public/README.en.md) · [委派机制与使用约束](public/delegation.md)
 
-> Let **Google Antigravity** and **OpenAI Codex** work together like teammates on Windows.
+AgyDex 让 Windows 上的 **Antigravity 和 Codex 双向协作**，复用本机已登录的官方客户端。你可以按模型特长或可用额度自由分工，随时调整；你正在对话的一端是**委派方**，接手干活的另一端是**执行方**。
 
-Ask in plain language from either client, and it automatically delegates the task to the other side—reusing the official subscriptions you are already signed into locally.
+## 🤝 能做什么
 
-## 🤝 What It Can Do
-
-| Direction | Common Tasks | Safety Boundaries |
+| 协作方向（委派方 → 执行方） | 常见用途 | 安全边界 |
 | :--- | :--- | :--- |
-| **Antigravity → Codex** | Q&A, code analysis, design proposals, code/doc reviews; built-in `sub-codex` for independent blind reviews; code edits and tests after your explicit approval. | Read-only by default. Edits and tests require your explicit approval and run in an isolated copy first unless you allow editing the project directly. |
-| **Codex → Antigravity** | Q&A, code analysis, architecture design, cross-reviews; code edits and targeted verification after your explicit approval. | Read-only by default. Automatically blocks `.env*`, private keys, credentials, and any path outside the current project directory. Edits and verification require your explicit approval and run in an isolated copy first unless you allow editing the project directly. |
+| **Antigravity → Codex** | 问答、分析代码、出方案、审查代码/文档；内置 `sub-codex` 独立盲审；授权后改代码并跑针对性测试。 | 默认只读；改代码和跑测试须经你明确授权，默认先改独立副本。 |
+| **Codex → Antigravity** | 问答、分析代码、设计方案、交叉审查；授权后同样可改代码或做针对性验证。 | 默认只读；自动拦截 `.env*`、私钥、凭据及项目外访问；改代码和验证同样须明确授权且默认先改副本。 |
 
-## 💬 Example Prompts
+## 💬 怎么使用
 
-Just ask naturally in **Codex** or **Antigravity**:
+不用记任何工具名或参数，直接在 **Antigravity** 或 **Codex** 对话框里说清**「谁来做、能改哪里、做到什么程度算完成」**即可：
 
-### Code & Testing
+| 场景 | 可以直接这样说 |
+| :--- | :--- |
+| **设计与实现分工** | 你先确定接口方案，让 Codex 在副本里实现并跑相关单测。先给我看差异，暂不合入。 |
+| **允许直接改项目** | 允许 AGY 直接修改当前项目的导出模块并做针对性验证，其他模块别动，全量测试由你负责。 |
+| **独立只读盲审** | 让 `sub-codex` 独立检查这次改动，只列有证据的问题和复现条件，不要改文件。 |
+| **文档与纯文本** | 让 AGY 润色这篇版本说明，保留所有日期、金额和链接，返回完整正文。 |
+| **中途调整分工** | 后续步骤由你接手，先核对已完成的改动，沿用仍然有效的验证结果。 |
+| **管理会话与面板** | 打开 AgyDex 控制面板 / 重置当前项目的 Codex 委派会话 / 用高推理强度做一次临时评审。 |
 
-- "Ask Codex to inspect the login auth flow in this project for concurrency issues and suggest a minimal fix."
-- "Ask agy to add input validation to `src/router.ts` and run the related unit tests."
-- "Send `sub-codex` to do an independent blind review of the files I just changed, focusing on edge cases and regression risks."
+> 想了解权限边界、多步验收、会话隔离、长任务等待与限流接管规则，请参阅 [委派机制与使用约束](public/delegation.md)。
 
-### Splitting Work Across Agents
+## ✨ 核心特点
 
-- "Keep the frontend UI and interactions in agy, and delegate the backend API changes and unit tests to Codex."
-- "Implement the core logic according to the plan first, then send `sub-codex` for an independent review so we can fix any issues together."
-- "Ask agy to evaluate how `src/router.ts` is split up, then hand the conclusions to Codex to implement the refactor."
+- **按需分工、统一把关**：委派方负责整理目标与验收标准，多步任务简报进度并最终验收；执行方遇限流或额度耗尽时，委派方可在原授权内接续已有成果。
+- **上下文延续且严格隔离**：同一主对话可连续追问并自动按需读取项目规范；切换主对话或权限范围时自动隔离，互不串台。
+- **后台等待与防重恢复**：长任务自动托管等待，回执丢失时凭原任务编号查询进度，避免重复派发。
+- **零依赖开箱即用**：只需 Node.js `>= 22.14.0`，无需 `npm install`，两条命令完成体检与双端配置。
+- **本地控制面板**：可视化查看双端委派子对话、实时运行状态、模型与上下文用量，随时管理配置与会话绑定。
 
-### Non-Code Tasks
+![本地控制面板 - 委派子对话](public/dashboard-transcripts.png)
 
-- "Ask agy to review this API design doc and flag any missing error or edge cases."
-- "Have Codex review this requirements spec and point out contradictions or ambiguous parts."
-- "Ask Codex to compare these two technical approaches and give a clear recommendation."
-- "Ask agy to polish these release notes so everyday users can read them easily."
+## 🚀 快速开始
 
-### Sessions & Dashboard
+### 1. 准备工作
 
-- "Open the AgyDex dashboard."
-- "Reset the Codex delegated session for this project and start a fresh conversation."
-- "Ask Codex for a one-off review with high reasoning effort without affecting this project's ongoing session."
+- **系统**：Windows 10 / 11
+- **Node.js**：`22.14.0` 或更高版本
+- **官方 CLI**：本机已安装并登录官方 **Codex CLI**（ChatGPT 登录）和/或 **Antigravity CLI（`agy`）**
+- **Git（可选）**：安装后可在续聊时自动附带最新改动摘要，未安装不影响正常使用
 
-## ✨ Key Features
+### 2. 下载并安装
 
-- **Conversation-Bound Follow-Ups**: Repeated delegations in the same conversation/project stay bound to the same target session so context carries over automatically (with recent Git change summaries when available). Reset anytime or run one-off questions without touching the binding.
-- **Direct Local Project Reads**: Only the task and relevant paths are sent—the other agent reads local project files on demand instead of stuffing large file contents into the prompt, saving context.
-- **Background Long-Task Handling**: Heavy reviews or implementations run in the background in bounded steps so client timeouts won't interrupt or duplicate work.
-- **Clean Context Isolation**: Private global prompts and plugins are never leaked across clients. New sessions only pass project instruction file paths (such as `AGENTS.md` or `GEMINI.md`) to read on demand, while cross-project preferences live separately in the dashboard.
-- **Zero-Dependency Setup**: Requires only Node.js `>= 22.14.0`—no `npm install`, just two commands to check your environment and configure both clients.
-- **Local Dashboard**: Browse full cross-agent delegation transcripts, model and context usage, switch default models and reasoning effort, and manage session bindings visually.
-
-![Delegated Sub-Conversations Dashboard](public/dashboard-transcripts-en.png)
-
-## 🚀 Quick Start
-
-### 1. Prerequisites
-
-- **OS**: Windows 10 / 11
-- **Node.js**: `22.14.0` or later
-- **Official CLIs**: Official **Codex CLI** (signed in with ChatGPT) and/or **Antigravity CLI (`agy`)** installed and logged in
-- **Git (optional)**: Adds automatic change summaries to follow-up turns; everything works fine without it
-
-### 2. Download & Install
-
-Download the latest Windows ZIP from [GitHub Releases](https://github.com/zx311/agydex/releases/latest) and extract it. Open PowerShell in the extracted folder and run:
+前往 [GitHub Releases](https://github.com/zx311/agydex/releases/latest) 下载最新的 Windows 压缩包并解压。在解压目录打开 PowerShell，依次运行：
 
 ```powershell
 node setup.mjs doctor
 node setup.mjs init
 ```
 
-Once the check passes, **reopen Codex and Antigravity** and you are ready to go.
+看到检查通过后，**重新打开 Codex 和 Antigravity** 即可开始使用。
 
-> Configuration and session data are stored in `%LOCALAPPDATA%\AgyDex\config.local.json`. Setup pins your current Node 22+ executable path automatically, so switching Node versions later with tools like `nvm` won't break either client.
+> 配置文件与会话数据保存在 `%LOCALAPPDATA%\AgyDex\config.local.json`。安装时会自动锁定当前 Node 22+ 路径，之后用 `nvm` 切换 Node 版本也不影响使用。
 
-## 🖥️ Local Dashboard
+## 🖥️ 本地控制面板
 
-The first time you delegate a task, AgyDex returns a local dashboard link. You can also say "Open the AgyDex dashboard" in chat at any time.
+首次发起协作时，AgyDex 会自动给出一个本地控制面板链接，你也可以随时在对话里说「打开 AgyDex 控制面板」。
 
-| Tab | What You Can Do |
+| 功能页 | 你可以做什么 |
 | :--- | :--- |
-| **Delegations** | View full cross-agent transcripts, models used, reasoning effort, and context usage. |
-| **Settings** | Switch default models and reasoning effort, configure dashboard launch behavior, and edit cross-project preferences. |
-| **Sessions** | Inspect project session bindings and reset a project's delegated context in one click. |
-| **Environment & Version** | Check your AgyDex version, look for updates, inspect dependencies, and clear stale locks. |
-| **Logs** | View run timestamps and statuses (metadata only—**prompts and replies are never saved**). |
+| **委派子对话** | 查看双端完整协作记录、实时运行状态、使用的模型、推理强度和上下文用量。 |
+| **配置设置** | 切换双端默认模型与推理强度、调整面板打开方式、编辑跨项目个人偏好。 |
+| **会话绑定** | 查看各项目的续聊绑定，一键重置某个项目的对话上下文。 |
+| **环境与版本** | 查看当前版本、检查更新、排查环境问题和清理残留锁。 |
+| **运行日志** | 查看调用时间与状态（只记元数据，**不记录对话正文**）。 |
 
-## 🔒 Privacy & Security
+## 🔒 隐私与安全
 
-- **Local-Only**: Both the bridge server and dashboard run strictly on `127.0.0.1` and never upload your conversation data.
-- **No Credential Access**: Never reads or forwards `OPENAI_API_KEY`, `GOOGLE_API_KEY`, or other API key environment variables, and never copies account credentials.
-- **Path & Secret Protection**: Restricts access to the current project directory and blocks `.env*`, `.git`, private keys, and credential files.
-- **No Transcript Bodies Stored**: Local logs and state files keep metadata only, never your prompt text or model responses.
+- **本地桥接、仅本机监听**：桥接服务在本机运行，面板只监听 `127.0.0.1`（委派任务与相关文件仍会由目标官方客户端发往对应模型服务）。
+- **不碰登录凭据**：绝不读取或透传 `OPENAI_API_KEY`、`GOOGLE_API_KEY` 等密钥环境变量，也不拷贝账号凭据文件。
+- **路径校验与沙箱隔离**：桥接层校验传入路径并拦截敏感文件；AGY 端带有运行期守卫，Codex 端运行期读取由其自身沙箱控制。
+- **不存对话正文**：桥接日志与绑定文件只保留时间、状态等元数据，不保存提问与回答正文。
 
-## 🔄 Update, Rollback & Uninstall
+## 🔄 更新、回滚与卸载
 
-You can check for updates and copy the upgrade command from **Settings → Environment & Version** in the dashboard, or run these commands in PowerShell (close Codex, Antigravity, and any standalone dashboard before updating or rolling back):
+在控制面板的「设置 → 环境与版本」可直接检查新版本并复制升级命令。也可以在 PowerShell 中手动操作（执行更新或回滚前，请先退出 Codex、Antigravity 和独立控制面板）：
 
 ```powershell
 $agydex = Join-Path $env:LOCALAPPDATA 'AgyDex\install\launcher.mjs'
 
-# Check current version / check for updates
+# 查看当前版本 / 检查更新
 node --experimental-strip-types $agydex setup version
 node --experimental-strip-types $agydex setup update
 
-# Install update (verifies release signature; reopen both clients afterward)
+# 安装更新（自动校验签名，完成后重新打开两端客户端）
 node --experimental-strip-types $agydex setup update --apply
 
-# Roll back to the previous version
+# 回滚到上一个版本
 node --experimental-strip-types $agydex setup rollback
 
-# Uninstall both client integrations
+# 卸载双端集成
 node --experimental-strip-types $agydex setup uninstall
 
-# Open the dashboard manually
+# 手动打开控制面板
 node --experimental-strip-types $agydex dashboard
 ```
 
-## ❓ FAQ
+## ❓ 常见问题
 
-**1. The dashboard says disconnected after I start a new chat.**  
-The dashboard shuts down with the previous chat session. Just say "Open the AgyDex dashboard" in your new chat, or launch it manually in PowerShell:
+**1. 重开对话后，之前的控制面板页面显示断开了？**
+
+控制面板会随当前对话一起关闭。在新对话里说一句「打开 AgyDex 控制面板」，或在 PowerShell 中手动启动即可：
 
 ```powershell
 $agydex = Join-Path $env:LOCALAPPDATA 'AgyDex\install\launcher.mjs'
 node --experimental-strip-types $agydex dashboard
 ```
 
-(If you installed from source, run `node dashboard.mjs` inside the repository folder.)
+（如果是从源码目录安装，直接在项目目录运行 `node dashboard.mjs` 即可。）
 
-**2. Codex hits sandbox or permission errors when editing files on Windows.**  
-This usually happens when the project folder is not owned by your current Windows user. Run PowerShell as Administrator to restore ownership and reset inherited permissions:
+**2. 在 Windows 上让 Codex 改代码时提示沙箱或权限错误？**
+
+通常是项目文件夹的所有者不是当前登录用户。用管理员权限打开 PowerShell，把目录所有权归还给当前用户即可：
 
 ```powershell
-icacls "<project-dir>" /setowner "<your-username>" /T /C
-icacls "<project-dir>" /reset /T /C
+icacls "<项目目录>" /setowner "<你的用户名>" /T /C
+icacls "<项目目录>" /reset /T /C
 ```
 
-**3. How do I set up a dedicated directory for Codex `app-server`?**  
-The default setup works for most users. If you want an isolated directory for `app-server`, click **Configure isolated home & sign in** in the dashboard Settings, or run `node setup.mjs app-server` and follow the prompts.
+**3. 想单独为 Codex `app-server` 配一个干净目录怎么做？**
 
-## 🛠️ Development & Running from Source
+平时保持默认即可。如有需要，可在控制面板「配置设置」点击「配置独立目录并登录」，或运行 `node setup.mjs app-server` 按提示完成。
 
-Install from source, open the dashboard, or run the full offline test suite (fully mocked locally, **0 model quota**):
+## 🛠️ 开发者与源码运行
+
+从源码目录直接安装、打开面板或运行全量离线测试（纯本地模拟，**0 模型额度**）：
 
 ```powershell
 node setup.mjs init
@@ -151,6 +137,6 @@ node dashboard.mjs
 npm test
 ```
 
-## 📄 License
+## 📄 开源协议
 
-Licensed under the [MIT License](LICENSE).
+本项目基于 [MIT License](LICENSE) 开源。

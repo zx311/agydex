@@ -11,15 +11,8 @@
       ]
     },
     "answer": {
-      "description": "Complete answer with findings and file evidence.",
+      "description": "Complete deliverable or concise work report with key evidence and risks. Avoid repeating test lists.",
       "type": "string"
-    },
-    "summary": {
-      "description": "Optional concise handoff only when answer is long; set to null when answer is already concise or ephemeral.",
-      "type": [
-        "string",
-        "null"
-      ]
     },
     "testsRun": {
       "type": "array",
@@ -37,7 +30,6 @@
   "required": [
     "taskStatus",
     "answer",
-    "summary",
     "testsRun",
     "untested"
   ]

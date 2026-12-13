@@ -269,7 +269,7 @@ export function parseAgy(result, expectedSession?: string) {
     }
   } : undefined;
   const hasUsage = tokenUsage && Object.keys(tokenUsage.last).length > 0;
-  return {status,sessionId:id,answer:typeof body.summary === 'string' && body.summary.trim() ? body.summary : body.answer,deniedActions:denied,commands:[],testsRun:body.testsRun,untested:body.untested,...(hasUsage ? {tokenUsage} : {})};
+  return {status,sessionId:id,answer:body.answer,deniedActions:denied,commands:[],testsRun:body.testsRun,untested:body.untested,...(hasUsage ? {tokenUsage} : {})};
 }
 
 export function createAgyAdapter(exe: string, state: string, invoke = run): BridgeAdapter {
@@ -307,7 +307,7 @@ export function createAgyAdapter(exe: string, state: string, invoke = run): Brid
       const body = request.sessionId ? prompt : [
         root ? 'Authorized project root (absolute path): '+JSON.stringify(root)+'. '+scopeHint :
           'This request has no project directory. Answer using the conversation only.',
-        prompt,'Return one JSON object with taskStatus (completed, partial or blocked), complete answer, optional summary (only when answer is long), testsRun and untested. Use blocked for unavailable evidence or actions.'
+        prompt,'Return one JSON object with taskStatus (completed, partial or blocked), complete answer, testsRun and untested. Use blocked for unavailable evidence or actions.'
       ].join('\n\n');
       const input = JSON.stringify({event:'user',message:{content:body+'\n\nUse the native finish tool once with the requested structured outcome when ready, including partial or blocked results. It completes only this turn.'}})+'\n';
       const listings = path.join(cwd,'listings');

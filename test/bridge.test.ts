@@ -357,7 +357,7 @@ test('exec adapter runs a synthetic CLI over stdin and parses the protocol on re
     "const emit = event => console.log(JSON.stringify(event));",
     "emit({type:'thread.started',thread_id:" + JSON.stringify(id) + "});",
     "emit({type:'item.completed',item:{type:'command_execution',exit_code:0,status:'completed'}});",
-    "emit({type:'item.completed',item:{type:'agent_message',text:JSON.stringify({taskStatus:'completed',answer:args.includes('resume')?'resumed':'first',testsRun:[],untested:[]})}});",
+    "emit({type:'item.completed',item:{type:'agent_message',text:JSON.stringify({taskStatus:'completed',answer:args.includes('resume')?'resumed':'first',summary:'short',testsRun:[],untested:[]})}});",
     "emit({type:'turn.completed'}); }); }"
   ].join('\n'));
   f.runtime.adapter = createExecAdapter(process.execPath,(exe,args,...rest) => run(exe,[shim,...args],...rest));
@@ -722,9 +722,9 @@ test('Phase 1-2 security, scoped locking, reviewBase deleted/dotdir diffs, authM
   assert.equal(seenCalls.at(-1).conversationId, roConv);
   inp.end(); out.end();
 
-  // 7. outcome.json satisfies OpenAI Strict Structured Outputs invariants (all properties required; nullable summary)
+  // 7. outcome.json satisfies OpenAI Strict Structured Outputs invariants (all properties required, one answer)
   const outcomeSchema = JSON.parse(await fs.readFile(new URL('../src/adapters/outcome.json', import.meta.url), 'utf8'));
   assert.equal(outcomeSchema.additionalProperties, false);
   assert.deepEqual([...outcomeSchema.required].sort(), Object.keys(outcomeSchema.properties).sort());
-  assert.deepEqual(outcomeSchema.properties.summary.type, ['string', 'null']);
+  assert.deepEqual([...outcomeSchema.required].sort(), ['answer','taskStatus','testsRun','untested']);
 });

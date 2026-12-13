@@ -124,11 +124,18 @@ test('delegation injects instruction context for fresh sessions and respects eac
     assert.equal(result.status, 'ok');
     assert.equal(prompts.length, count + 1);
     const prompt = prompts[count];
+    if (!result.resumed && !request.fork) {
+      assert.match(prompt,/Resolve ambiguity from relevant sources.*critical gaps rather than guessing/);
+      assert.match(prompt,/Give one complete deliverable.*concise unless detail is requested.*risks without repeating testsRun or untested/);
+    }
     const projectLine = prompt.split('\n').find(line => line.startsWith(projectInstructionsHeading));
     assert.equal(projectLine, project ? projectInstructionsHeading + JSON.stringify([
       `AGENTS.md (${Buffer.byteLength(projectBody)} B)`, `src/GEMINI.md (${Buffer.byteLength(projectBody)} B)`
     ]) : undefined);
     assert.ok(!prompt.includes(projectBody));
+    assert.equal(prompt.includes('Read entries when required or project rules are unclear'), project);
+    if (project) assert.match(prompt,/Skip optional reads for fully specified tasks.*Follow routing within workspace.*relevant sections.*bridge limits/);
+    assert.equal(prompt.includes('Reuse valid project rules'), Boolean((result.resumed || request.fork) && (!request.allowWrite || request.writeTarget === 'workspace') && config.projectInstructions !== 'off'));
     assert.equal(prompt.includes(sharedInstructionsHeading), shared);
     assert.equal(prompt.includes(`<BRIDGE_SHARED_INSTRUCTIONS>\n${sharedBody}\n</BRIDGE_SHARED_INSTRUCTIONS>`), shared);
     const log = await fs.readFile(path.join(state, 'logs', result.runId + '.json'), 'utf8');
@@ -151,25 +158,59 @@ test('delegation injects instruction context for fresh sessions and respects eac
   assert.equal(resumed.sessionId, first.sessionId);
   assert.doesNotMatch(prompts[1], /Act as one external agent\.|Priority paths:/);
   const fork = await ask({mode: 'review', fork: true, paths: []}, {}, false, false);
+  assert.match(prompts[2], /Reuse valid project rules.*Recheck relevant entries.*scope change/);
   assert.equal(fork.forkedFrom, first.sessionId);
   assert.notEqual(fork.sessionId, first.sessionId);
   assert.doesNotMatch(prompts[2], /Act as one external agent\.|Priority paths:/);
-  const ephemeral = await ask({ephemeral: true});
+  const ephemeral = await ask({ephemeral: true, mode: 'review'});
+  assert.match(prompts.at(-1)!, /Use supplied review evidence first.*Follow mandatory project rules/);
   assert.notEqual(ephemeral.sessionId, first.sessionId);
   assert.equal(ephemeral.resumed, false);
   const fresh = await ask({newSession: true});
   assert.notEqual(fresh.sessionId, first.sessionId);
   assert.equal(fresh.resumed, false);
   await ask({projectDir: undefined, conversationId: undefined, ephemeral: true, paths: []}, {}, false, true);
+  assert.doesNotMatch(prompts.at(-1)!, /active shell syntax|Batch cohesive|Project instruction files/);
+  assert.match(prompts.at(-1)!, /Never delegate.*access credentials.*version control/);
   await ask({ephemeral: true}, {projectInstructions: 'off'}, false, true);
   await ask({ephemeral: true}, {sharedInstructionsEnabled: false}, true, false);
+  const write = {mode: 'implement', allowWrite: true, writeTarget: 'workspace'} as const;
+  await ask(write);
+  await ask(write, {}, false, false);
+  await ask(write, {projectInstructions: 'off'}, false, false);
   const scratchRun = await ask({mode: 'implement', allowWrite: true, input: 'Implement and run the full regression suite'}, {}, false, true);
   assert.equal(path.dirname(scratchRun.workspace!), scratch);
   assert.match(prompts.at(-1)!, /run the full regression suite\n\nVerification: Run only targeted regression checks for changed behavior/);
   const verified = await ask({mode: 'verify', allowWrite: true, paths: undefined}, {}, false, false);
   assert.equal(verified.sessionId,scratchRun.sessionId);
-  assert.match(prompts.at(-1)!, /Run only targeted regression checks for changed behavior.*host-assigned checks runnable in this sandbox.*Do not invoke or retry binaries or paths outside this sandbox once denied\/missing.*testsRun.*untested/);
+  assert.match(prompts.at(-1)!, /Run only targeted regression checks for changed behavior.*assigned by the host.*after final edits within this sandbox.*Never use denied\/missing.*Stop on Windows sandbox setup failure or elevation.*testsRun.*untested/);
   assert.doesNotMatch(prompts.at(-1)!, /Act as one external agent\./);
+});
+
+test('plain tasks retain accuracy and safety without project overhead on both routes', async t => {
+  const base = await tempDirectory(t);
+  for (const name of ['exec','app-server','agy','agy-acp'] as const) {
+    const provider = name.startsWith('agy') ? 'agy' : 'codex';
+    const prompts: string[] = [];
+    const conversationId = randomUUID();
+    const runtime = {
+      state: base, config: {sharedInstructionsEnabled: false},
+      adapter: {name, async execute(request, _workspace, prompt) {
+        prompts.push(prompt);
+        return {status:'ok', sessionId:request.sessionId ?? randomUUID(),answer:'Fixture'};
+      }}
+    };
+    for (const input of ['Translate the paragraph', 'Keep the original names']) {
+      const result = await delegate({conversationId,input},undefined,runtime,provider);
+      assert.equal(result.status,'ok');
+      assert.ok(prompts.at(-1)!.includes(input));
+    }
+    assert.match(prompts[0],/Never delegate.*access credentials.*version control/);
+    assert.match(prompts[0],/stale or conflicting facts.*critical gaps rather than guessing/);
+    assert.match(prompts[0],/Give one complete deliverable/);
+    assert.doesNotMatch(prompts.join(' '),/active shell syntax|Batch cohesive|Project instruction files/);
+    assert.doesNotMatch(prompts[1],/Act as one external agent/);
+  }
 });
 
 test('shared instruction storage round trips normalized content and rejects links', async t => {

@@ -72,7 +72,7 @@ readline.createInterface({input: process.stdin}).on('line', line => {
         sessionId,
         update: {
           sessionUpdate: 'agent_message_chunk',
-          content: {type: 'text', text: JSON.stringify({taskStatus: 'completed', answer, testsRun: [], untested: []})}
+          content: {type: 'text', text: JSON.stringify({taskStatus: 'completed', answer, summary: text.includes('WITH_SUMMARY') ? 'short' : null, testsRun: [], untested: []})}
         }
       }});
       reply({stopReason: 'end_turn'});

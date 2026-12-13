@@ -174,6 +174,7 @@ test('app-server fork and token events preserve the main thread; reuse, idle exp
   const f = await setup(t);
   const first = await f.ask();
   assert.equal(first.status,'ok');
+  assert.equal(first.answer,'offline result');
   assert.equal(first.tokenUsage.last.totalTokens,17);
   await fs.writeFile(path.join(f.cwd,'config.toml'),'[projects.'+JSON.stringify(f.cwd)+']\ntrust_level = "trusted"\n');
   const resume = await f.ask();
@@ -242,7 +243,9 @@ test('auto falls back only before submission; explicit adapter and app-only feat
 test('app-server workspace writes require explicit consent and a workspace sandbox', async t => {
   const f = await setup(t,true);
   assert.equal((await f.ask({mode:'implement',writeTarget:'workspace'})).status,'write_consent_required');
-  assert.equal((await f.ask({mode:'implement',allowWrite:true,writeTarget:'workspace'})).status,'ok');
+  const report = await f.ask({mode:'implement',allowWrite:true,writeTarget:'workspace'});
+  assert.equal(report.status,'ok');
+  assert.equal(report.answer,'offline result');
 });
 
 test('Windows app-server stops before dispatch when sandbox setup is required', {skip:process.platform !== 'win32'}, async t => {

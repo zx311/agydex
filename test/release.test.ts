@@ -29,6 +29,18 @@ test('public snapshots contain the install template and offline tests without pr
     await assert.rejects(fs.stat(path.join(snapshot, name)), {code: 'ENOENT'});
   }
   assert.doesNotMatch(await fs.readFile(path.join(snapshot, 'README.md'), 'utf8'), /docs\/changes\.md/);
+  const runtime = await readRuntime(snapshot);
+  for (const name of ['README.md', 'public/README.en.md', 'public/delegation.md']) {
+    const page = runtime.get(name)?.toString('utf8');
+    assert.ok(page, name);
+    if (name === 'README.md') assert.match(page, /委派机制与使用约束/);
+    if (name !== 'public/delegation.md') assert.match(page, /\]\((?:public\/)?delegation\.md\)/);
+    for (const [, href] of page.matchAll(/\]\(([^)]+)\)/g)) {
+      if (/^https?:/.test(href)) continue;
+      const target = path.posix.join(path.posix.dirname(name), href.split('#')[0]);
+      assert.ok(runtime.has(target), `${name} links to missing file ${target}`);
+    }
+  }
 });
 
 test('release provenance rejects an untracked file', async t => {
