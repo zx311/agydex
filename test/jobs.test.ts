@@ -32,12 +32,14 @@ test('all delegation tools advertise and enforce prompt and path limits before d
     assert.doesNotMatch(hostInstructions,/work solo unless|BOTH sides likely save|Reassess before corrections/);
     assert.match(hostInstructions,/Check completeness and ambiguity.*Scale detail to complexity for first-pass accuracy/);
     assert.match(hostInstructions,/Derive authorized briefs yourself.*one owner per deliverable and check.*host-only checks local/);
+    assert.match(hostInstructions,/For blind reviews, withhold prior conclusions.*already analyzed or designed the plan.*pass known locations, facts, decisions and constraints.*reuse the agreed plan.*leave unread implementation details to the child/);
     assert.match(hostInstructions,/Budget 3000 Unicode code points.*4000.*only redundancy.*No cumulative cap/);
     assert.match(hostInstructions,/deltas only with valid same-child context.*restoring missing/);
     assert.match(hostInstructions,/fewest safe steps.*independent deliverables.*only if still over limit or unsafe/);
     assert.match(hostInstructions,/Reuse verified deliverables.*one step report once.*post a plan.*delegate serially.*before each next step.*key outcomes, checks and gaps only/);
     assert.match(hostInstructions,/Use returned progress directly.*Skip routine per-step audits, logs, retests and fixes/);
-    assert.match(hostInstructions,/explicit failures, blockers, serious errors, hard constraint violations or safety risks immediately.*Pause affected steps only/);
+    assert.match(hostInstructions,/avoid re-reading confirmed context or full-file code reviews between steps.*defer host-only tests and lint to final verification unless a later step depends on them/);
+    assert.match(hostInstructions,/explicit failures, blockers, serious errors, hard constraint violations or safety risks immediately.*inspecting only the affected slice.*Pause affected steps only/);
     assert.match(hostInstructions,/At completion verify combined results against original requirements.*existing evidence.*Batch remaining fixes and verify them/);
     assert.doesNotMatch(hostInstructions,/Check even ok|prefer the original child|two consecutive fixes/);
     assert.match(hostInstructions,/read-only scope and independent review.*terminal quota take over per returned hostGuidance/);

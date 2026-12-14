@@ -269,7 +269,7 @@ export class AgyAcpAdapter implements BridgeAdapter {
         const hello = await client.request('initialize', {
           protocolVersion: 1,
           clientCapabilities: {fs: {readTextFile: false, writeTextFile: false}, terminal: false},
-          clientInfo: {name: 'agydex', version: '0.2.1'}
+          clientInfo: {name: 'agydex', version: '0.2.3'}
         });
         if (typeof hello?.agentInfo?.name !== 'string') throw Error('agy_acp_unavailable');
         this.supportsLoad = !!(hello?.agentCapabilities?.loadSession || hello?.agentCapabilities?.sessionCapabilities?.load);

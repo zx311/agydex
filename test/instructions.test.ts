@@ -125,7 +125,8 @@ test('delegation injects instruction context for fresh sessions and respects eac
     assert.equal(prompts.length, count + 1);
     const prompt = prompts[count];
     if (!result.resumed && !request.fork) {
-      assert.match(prompt,/Resolve ambiguity from relevant sources.*critical gaps rather than guessing/);
+      assert.match(prompt,/Reuse valid evidence and any host-supplied analysis or plan.*avoid repeating full investigations, redesigns/);
+      assert.match(prompt,/Resolve ambiguity from relevant sources.*plan errors, compatibility or safety risks.*critical gaps rather than guessing/);
       assert.match(prompt,/Give one complete deliverable.*concise unless detail is requested.*risks without repeating testsRun or untested/);
     }
     const projectLine = prompt.split('\n').find(line => line.startsWith(projectInstructionsHeading));
@@ -206,7 +207,8 @@ test('plain tasks retain accuracy and safety without project overhead on both ro
       assert.ok(prompts.at(-1)!.includes(input));
     }
     assert.match(prompts[0],/Never delegate.*access credentials.*version control/);
-    assert.match(prompts[0],/stale or conflicting facts.*critical gaps rather than guessing/);
+    assert.match(prompts[0],/Reuse valid evidence and any host-supplied analysis or plan.*avoid repeating full investigations, redesigns/);
+    assert.match(prompts[0],/stale or conflicting facts.*plan errors, compatibility or safety risks.*critical gaps rather than guessing/);
     assert.match(prompts[0],/Give one complete deliverable/);
     assert.doesNotMatch(prompts.join(' '),/active shell syntax|Batch cohesive|Project instruction files/);
     assert.doesNotMatch(prompts[1],/Act as one external agent/);
