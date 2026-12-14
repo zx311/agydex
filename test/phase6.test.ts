@@ -661,11 +661,11 @@ test('model catalogs use offline fixtures, authenticate, cache, refresh, and fal
   await fs.mkdir(appServerHome);
   await fs.mkdir(codexHome);
   await fs.writeFile(configPath, JSON.stringify({appServerHome}));
-  await fs.writeFile(appCache, JSON.stringify({models: [
+  await fs.writeFile(appCache, JSON.stringify({fetched_at: '2026-12-14T02:00:00Z', models: [
     {slug: 'shown-model', display_name: 'Shown model', context_window: 250, supported_reasoning_levels: [{effort: 'low'}, {effort: 'high'}]},
     {slug: 'hidden-model', visibility: 'hide', context_window: 0}
   ]}));
-  await fs.writeFile(homeCache, JSON.stringify({models: [{slug: 'home-model', context_window: 10.5}]}));
+  await fs.writeFile(homeCache, JSON.stringify({fetched_at: '2026-12-11T02:00:00Z', models: [{slug: 'home-model', context_window: 10.5}]}));
   assert.deepEqual(await readCodexContextWindows({appServerHome, codexHomeDirs: [codexHome]}), {'shown-model': 250});
 
   const sessions = path.join(appServerHome, 'sessions');
@@ -736,6 +736,64 @@ test('model catalogs use offline fixtures, authenticate, cache, refresh, and fal
   assert.deepEqual(fallback.codex.models, [{id: 'gpt-6.2-sol', label: 'gpt-6.2-sol'}]);
   assert.deepEqual(fallback.agy.models, [{id: 'gemini-4-neon-high', label: 'gemini-4-neon-high'}]);
   assert.equal(calls, 3);
+});
+
+test('codex model discovery prefers the freshest cache by fetched_at or mtime', async t => {
+  const base = await fs.mkdtemp(path.join(process.cwd(), '.phase6-models-fresh-'));
+  t.after(() => fs.rm(base, {recursive: true, force: true}));
+  const appServerHome = path.join(base, 'app-server-home');
+  const codexHome = path.join(base, 'codex-home');
+  const appCache = path.join(appServerHome, 'models_cache.json');
+  const homeCache = path.join(codexHome, 'models_cache.json');
+  await fs.mkdir(appServerHome);
+  await fs.mkdir(codexHome);
+
+  // Newer fetched_at in ~/.codex beats stale appServerHome cache, and context windows prefer newer values while merging older-only slugs.
+  await fs.writeFile(appCache, JSON.stringify({
+    fetched_at: '2026-12-11T07:18:33.914834Z',
+    models: [
+      {slug: 'gpt-6.2-sol', display_name: 'GPT-6.2-Sol', context_window: 200, supported_reasoning_levels: [{effort: 'high'}]},
+      {slug: 'legacy-only', display_name: 'Legacy Only', context_window: 128}
+    ]
+  }));
+  await fs.writeFile(homeCache, JSON.stringify({
+    fetched_at: '2026-12-14T02:44:14.083973800Z',
+    models: [
+      {slug: 'gpt-6.3-astra', display_name: 'GPT-6.3-Astra', context_window: 512, supported_reasoning_levels: [{effort: 'high'}, {effort: 'persistent'}]},
+      {slug: 'gpt-6.2-sol', display_name: 'GPT-6.2-Sol', context_window: 256, supported_reasoning_levels: [{effort: 'high'}]}
+    ]
+  }));
+  const newerHome = await discoverModels({appServerHome, codexHomeDirs: [codexHome], runAgyModels: async () => ''});
+  assert.deepEqual(newerHome.codex.models.map(model => model.id), ['gpt-6.3-astra', 'gpt-6.2-sol']);
+  assert.deepEqual(await readCodexContextWindows({appServerHome, codexHomeDirs: [codexHome]}), {
+    'gpt-6.3-astra': 512,
+    'gpt-6.2-sol': 256,
+    'legacy-only': 128
+  });
+
+  // Equal fetched_at preserves appServerHome precedence.
+  await fs.writeFile(appCache, JSON.stringify({
+    fetched_at: '2026-12-14T02:44:14.083973800Z',
+    models: [{slug: 'app-tie', display_name: 'App Tie'}]
+  }));
+  const tie = await discoverModels({appServerHome, codexHomeDirs: [codexHome], runAgyModels: async () => ''});
+  assert.equal(tie.codex.models[0].id, 'app-tie');
+
+  // Missing or invalid fetched_at falls back to file mtime.
+  await fs.writeFile(appCache, JSON.stringify({fetched_at: 'not-a-date', models: [{slug: 'older-mtime'}]}));
+  await fs.writeFile(homeCache, JSON.stringify({models: [{slug: 'newer-mtime'}]}));
+  await fs.utimes(appCache, new Date('2026-12-10T00:00:00Z'), new Date('2026-12-10T00:00:00Z'));
+  await fs.utimes(homeCache, new Date('2026-12-14T00:00:00Z'), new Date('2026-12-14T00:00:00Z'));
+  const mtimeFallback = await discoverModels({appServerHome, codexHomeDirs: [codexHome], runAgyModels: async () => ''});
+  assert.equal(mtimeFallback.codex.models[0].id, 'newer-mtime');
+
+  // Newer cache with only hidden models falls through to the next non-empty cache.
+  await fs.writeFile(homeCache, JSON.stringify({
+    fetched_at: '2026-12-15T00:00:00Z',
+    models: [{slug: 'hidden-only', visibility: 'hide'}]
+  }));
+  const fallthrough = await discoverModels({appServerHome, codexHomeDirs: [codexHome], runAgyModels: async () => ''});
+  assert.equal(fallthrough.codex.models[0].id, 'older-mtime');
 });
 
 test('bridge run logs persist effective model and effort as metadata only', async t => {

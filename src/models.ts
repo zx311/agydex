@@ -41,16 +41,39 @@ function catalog(models: Model[], efforts: string[], recommendedModel: string, s
   return {models: [...entries.values()], efforts: [...new Set([...efforts, recommendedEffort])], recommendedModel, recommendedEffort, source};
 }
 
-async function* readCodexCaches({appServerHome, codexHomeDirs = [path.join(os.homedir(), '.codex')]}: CodexCacheOptions) {
+interface CodexCacheEntry {
+  slug?: unknown;
+  visibility?: unknown;
+  display_name?: unknown;
+  supported_reasoning_levels?: unknown;
+  context_window?: unknown;
+}
+
+function cacheUpdatedAt(fetchedAt: unknown, fallbackMs: number) {
+  if (typeof fetchedAt === 'string' && fetchedAt.trim()) {
+    const parsed = Date.parse(fetchedAt);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  return fallbackMs;
+}
+
+async function readCodexCaches({appServerHome, codexHomeDirs = [path.join(os.homedir(), '.codex')]}: CodexCacheOptions) {
   const dirs = appServerHome ? [appServerHome, ...codexHomeDirs] : codexHomeDirs;
+  const caches: {models: CodexCacheEntry[]; updatedAt: number; index: number}[] = [];
+  let index = 0;
   for (const dir of new Set(dirs)) {
     const file = path.join(dir, 'models_cache.json');
     try {
-      if (!(await lstat(file)).isFile()) continue;
+      const stat = await lstat(file);
+      if (!stat.isFile()) continue;
       const cache = JSON.parse((await readFile(file, 'utf8')).replace(/^\uFEFF/, ''));
-      if (Array.isArray(cache?.models)) yield cache.models;
+      if (Array.isArray(cache?.models)) {
+        caches.push({models: cache.models, updatedAt: cacheUpdatedAt(cache.fetched_at, stat.mtimeMs), index: index++});
+      }
     } catch { /* Try the next cache if this one is unavailable or invalid. */ }
   }
+  caches.sort((a, b) => b.updatedAt - a.updatedAt || a.index - b.index);
+  return caches.map(cache => cache.models);
 }
 
 function validContextWindow(value: unknown): value is number {
@@ -59,7 +82,7 @@ function validContextWindow(value: unknown): value is number {
 
 export async function readCodexContextWindows(options: CodexCacheOptions = {}): Promise<Record<string, number>> {
   const windows = new Map<string, number>();
-  for await (const entries of readCodexCaches(options)) {
+  for (const entries of await readCodexCaches(options)) {
     for (const entry of entries) {
       if (typeof entry?.slug === 'string' && entry.slug.trim() && validContextWindow(entry.context_window) && !windows.has(entry.slug)) {
         windows.set(entry.slug, entry.context_window);
@@ -70,7 +93,7 @@ export async function readCodexContextWindows(options: CodexCacheOptions = {}): 
 }
 
 async function readCodexModels(options: CodexCacheOptions): Promise<ProviderModelCatalog> {
-  for await (const entries of readCodexCaches(options)) {
+  for (const entries of await readCodexCaches(options)) {
     const models: Model[] = [];
     for (const entry of entries) {
       if (entry?.visibility === 'hide' || typeof entry?.slug !== 'string' || !entry.slug.trim()) continue;
