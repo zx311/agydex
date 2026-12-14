@@ -742,10 +742,12 @@
             <div class="release-details">
               <span id="release-status" role="status"></span>
               <a id="release-link" target="_blank" rel="noopener noreferrer" hidden>发布说明</a>
+              <button type="button" class="btn primary small" id="btn-apply-update" hidden>一键更新</button>
               <button type="button" class="btn small" id="btn-copy-update" hidden>复制升级命令</button>
             </div>
+            <p class="muted release-instructions" id="release-update-note" hidden></p>
             <p class="muted release-instructions" id="release-managed-help" hidden>
-              等委派结束后退出 Codex、Antigravity 和单独打开的控制面板，再把下面的命令粘贴到 PowerShell。
+              也可以等委派结束后退出 Codex、Antigravity 和单独打开的控制面板，再把下面的命令粘贴到 PowerShell 手动更新：
               <code class="mono release-command" id="release-command">node --experimental-strip-types "$env:LOCALAPPDATA\AgyDex\install\launcher.mjs" setup update --apply</code>
             </p>
           </div>
@@ -1297,9 +1299,41 @@
       const releaseResult = document.getElementById('release-result');
       const releaseStatus = document.getElementById('release-status');
       const releaseLink = document.getElementById('release-link');
+      const applyUpdateButton = document.getElementById('btn-apply-update');
+      const releaseUpdateNote = document.getElementById('release-update-note');
       const releaseManagedHelp = document.getElementById('release-managed-help');
       const releaseCommand = document.getElementById('release-command');
       const copyUpdateButton = document.getElementById('btn-copy-update');
+      let lastReleaseInfo = null;
+
+      const updateErrorMessages = {
+        update_in_progress: '已有更新正在进行，请稍候。',
+        active_runs_in_progress: '当前有正在执行的委派任务，请等待任务完成后再点击更新。',
+        install_busy_retry: '安装目录正在被其他进程占用，请稍后重试。',
+        git_not_found: '未检测到 Git，无法自动拉取源码更新，请先安装 Git 或改用发行版安装包。',
+        source_not_git_repo: '当前源码目录不是有效的 Git 仓库，无法自动拉取更新。',
+        git_detached_head: '当前处于分离头指针（detached HEAD），请先切回追踪分支后再更新。',
+        git_no_upstream: '当前分支未配置远程追踪分支（upstream），无法自动拉取。',
+        git_dirty_worktree: '源码目录存在未提交的本地修改，请先提交或暂存（git stash）后再更新。',
+        git_fetch_failed: '拉取远程 Git 仓库失败，请检查网络连接或仓库访问权限后重试。',
+        git_not_fast_forward: '当前分支与远程分叉或包含未推送提交，无法安全快进（--ff-only），请手动处理。',
+        git_merge_failed: '快进合并失败（可能存在冲突的未跟踪文件），请检查后手动执行 git pull --ff-only。',
+        update_check_failed: '检查官方发布版本失败，请检查网络后重试。',
+        release_download_failed: '下载官方更新包失败，请检查网络后重试。',
+        release_download_too_large: '更新包体积超出安全上限，已中止更新。',
+        invalid_release_signature: '更新包签名校验未通过，已中止更新。',
+        invalid_release_bundle: '更新包格式无效，已中止更新。',
+        invalid_release_file: '更新包包含非法文件路径，已中止更新。',
+        incomplete_release: '更新包内容不完整，已中止更新。',
+        incomplete_latest_release: '最新稳定版尚未附带完整更新资产，请稍后重试。',
+        invalid_latest_release: '未获取到有效的稳定发布版本，请稍后重试。',
+        release_startup_check_failed: '新版本启动自检未通过，已保留当前版本。',
+        release_directory_conflict: '目标版本目录存在异常文件冲突，已中止更新。',
+        release_downgrade_use_rollback: '不支持通过更新降级，如需回退请使用 setup rollback。',
+        update_unsupported: '当前安装方式不支持在线一键更新，请前往发布页下载最新安装包。',
+        timed_out: '更新超时，请检查网络后重试。',
+        cancelled: '更新已取消。'
+      };
 
       function formatUpgradeCommand(nodeExe) {
         const runner = typeof nodeExe === 'string' && nodeExe.trim()
@@ -1308,11 +1342,23 @@
         return `${runner} --experimental-strip-types "$env:LOCALAPPDATA\\AgyDex\\install\\launcher.mjs" setup update --apply`;
       }
 
+      function setUpdateNote(text) {
+        releaseUpdateNote.textContent = text || '';
+        releaseUpdateNote.hidden = !text;
+      }
+
       async function loadBridgeVersion() {
         try {
           const release = await api('/api/version');
+          lastReleaseInfo = release;
           bridgeVersion.textContent = 'v' + release.current;
           if (release.nodeExe) releaseCommand.textContent = formatUpgradeCommand(release.nodeExe);
+          if (release.restartRequired) {
+            releaseResult.hidden = false;
+            releaseLink.hidden = applyUpdateButton.hidden = copyUpdateButton.hidden = releaseManagedHelp.hidden = true;
+            releaseStatus.textContent = '已更新至 v' + release.current + '，请重启 Codex、Antigravity 与独立控制面板以生效。';
+            setUpdateNote('');
+          }
         } catch {
           if (bridgeVersion.textContent === '…') bridgeVersion.textContent = '读取失败';
         }
@@ -1320,18 +1366,32 @@
 
       checkUpdateButton.addEventListener('click', async () => {
         checkUpdateButton.disabled = true;
+        applyUpdateButton.disabled = true;
         releaseResult.hidden = false;
-        releaseLink.hidden = releaseManagedHelp.hidden = copyUpdateButton.hidden = true;
+        releaseLink.hidden = applyUpdateButton.hidden = releaseManagedHelp.hidden = copyUpdateButton.hidden = true;
+        setUpdateNote('');
         releaseStatus.textContent = '正在检查更新…';
         try {
           const release = await api('/api/version/check', {method: 'POST'});
+          lastReleaseInfo = release;
           bridgeVersion.textContent = 'v' + release.current;
           if (release.nodeExe) releaseCommand.textContent = formatUpgradeCommand(release.nodeExe);
           if (release.updateAvailable) {
             releaseStatus.textContent = '发现新版本 v' + release.latest;
             releaseLink.href = release.releaseUrl;
             releaseLink.hidden = false;
+            const mode = release.updateMode || (release.managed ? 'release' : 'none');
+            applyUpdateButton.hidden = mode === 'none';
             releaseManagedHelp.hidden = copyUpdateButton.hidden = !release.managed;
+            if (mode === 'git') {
+              setUpdateNote('源码 Git 安装：点击「一键更新」将执行 git pull --ff-only 并同步 AGY 插件，完成后重启客户端生效。');
+            } else if (mode === 'release') {
+              setUpdateNote('点击「一键更新」将自动下载并校验官方签名包，完成后重启两端客户端生效。');
+            } else {
+              setUpdateNote('当前为非 Git 源码目录，无法在线一键更新；请下载最新 Windows 压缩包重新初始化，或改用 git clone 源码安装。');
+            }
+          } else if (release.restartRequired) {
+            releaseStatus.textContent = '已更新至 v' + release.current + '，请重启 Codex、Antigravity 与独立控制面板以生效。';
           } else {
             releaseStatus.textContent = release.current === release.latest ? '当前已是最新稳定版' : '最新公开版本为 v' + release.latest;
           }
@@ -1339,6 +1399,52 @@
           releaseStatus.textContent = '检查更新失败，请稍后重试。';
         } finally {
           checkUpdateButton.disabled = false;
+          applyUpdateButton.disabled = false;
+        }
+      });
+
+      applyUpdateButton.addEventListener('click', async () => {
+        checkUpdateButton.disabled = true;
+        applyUpdateButton.disabled = true;
+        applyUpdateButton.textContent = '正在更新…';
+        releaseStatus.textContent = lastReleaseInfo?.updateMode === 'git'
+          ? '正在拉取源码并同步插件…'
+          : '正在下载并校验官方签名更新包…';
+        try {
+          const res = await api('/api/version/update', {method: 'POST', body: '{}'});
+          bridgeVersion.textContent = 'v' + res.currentVersion;
+          if (res.updated) {
+            applyUpdateButton.hidden = copyUpdateButton.hidden = releaseManagedHelp.hidden = true;
+            if (res.currentVersion !== res.previousVersion) {
+              releaseStatus.textContent = `已从 v${res.previousVersion} 更新至 v${res.currentVersion}，请重启 Codex、Antigravity 与独立控制面板以生效。`;
+            } else if (res.currentCommit) {
+              releaseStatus.textContent = `源码已更新至提交 ${res.currentCommit}（v${res.currentVersion}），请重启 Codex、Antigravity 与独立控制面板以生效。`;
+            } else {
+              releaseStatus.textContent = `已更新至 v${res.currentVersion}，请重启 Codex、Antigravity 与独立控制面板以生效。`;
+            }
+            setUpdateNote(res.pluginSynced
+              ? '已自动同步 AGY 插件配置；重启两端客户端后新版本即刻生效。'
+              : '重启 Codex、Antigravity 与独立控制面板后新版本即刻生效。');
+            toast('AgyDex 更新成功，请重启客户端生效');
+            void loadDoctor(true);
+          } else if (res.mode === 'git' && lastReleaseInfo?.latest && res.currentVersion !== lastReleaseInfo.latest) {
+            releaseStatus.textContent = `远程 Git 分支已是最新提交（当前 v${res.currentVersion}），尚未包含 v${lastReleaseInfo.latest}。`;
+            setUpdateNote('如果你正在跟踪自定义分支或镜像仓库，请待上游同步后重试或手动拉取。');
+          } else {
+            applyUpdateButton.hidden = copyUpdateButton.hidden = releaseManagedHelp.hidden = true;
+            releaseStatus.textContent = res.restartRequired
+              ? `已更新至 v${res.currentVersion}，请重启 Codex、Antigravity 与独立控制面板以生效。`
+              : `当前已是最新稳定版 v${res.currentVersion}`;
+            setUpdateNote('');
+          }
+        } catch (err) {
+          const detail = updateErrorMessages[err.message] || `更新失败（${err.message}），请稍后重试或手动更新。`;
+          releaseStatus.textContent = detail;
+          toast(detail);
+        } finally {
+          applyUpdateButton.textContent = '一键更新';
+          checkUpdateButton.disabled = false;
+          applyUpdateButton.disabled = false;
         }
       });
       copyUpdateButton.addEventListener('click', () => copyText(releaseCommand.textContent));

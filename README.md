@@ -47,7 +47,7 @@ AgyDex 让 Windows 上的 **Antigravity 和 Codex 双向协作**，复用本机�
 
 ### 2. 下载并安装
 
-前往 [GitHub Releases](https://github.com/zx311/agydex/releases/latest) 下载最新的 Windows 压缩包并解压。在解压目录打开 PowerShell，依次运行：
+前往 [GitHub Releases](https://github.com/zx311/agydex/releases/latest) 下载最新的 Windows 安装包 `agydex-vX.Y.Z-windows.zip`（不是底部的 `Source code` 压缩包）并解压。在解压目录打开 PowerShell，依次运行：
 
 ```powershell
 node setup.mjs doctor
@@ -67,7 +67,7 @@ node setup.mjs init
 | **委派子对话** | 查看双端完整协作记录、实时运行状态、使用的模型、推理强度和上下文用量。 |
 | **配置设置** | 切换双端默认模型与推理强度、调整面板打开方式、编辑跨项目个人偏好。 |
 | **会话绑定** | 查看各项目的续聊绑定，一键重置某个项目的对话上下文。 |
-| **环境与版本** | 查看当前版本、检查更新、排查环境问题和清理残留锁。 |
+| **环境与版本** | 查看当前版本、检查更新并一键更新（支持发行版与源码 Git 安装）、排查环境问题和清理残留锁。 |
 | **运行日志** | 查看调用时间与状态（只记元数据，**不记录对话正文**）。 |
 
 ## 🔒 隐私与安全
@@ -79,7 +79,9 @@ node setup.mjs init
 
 ## 🔄 更新、回滚与卸载
 
-在控制面板的「设置 → 环境与版本」可直接检查新版本并复制升级命令。也可以在 PowerShell 中手动操作（执行更新或回滚前，请先退出 Codex、Antigravity 和独立控制面板）：
+在控制面板的「设置 → 环境与版本」点击「检查更新」，发现新版本后可直接点击 **「一键更新」**（发行版自动校验官方 Ed25519 签名包，源码 Git 安装自动执行安全 `git pull --ff-only` 并同步 AGY 插件；完成后重启 Codex、Antigravity 与独立控制面板生效）。
+
+通过 Release 安装包部署的用户，也可以在 PowerShell 中手动操作（执行更新或回滚前，请先退出 Codex、Antigravity 和独立控制面板；源码安装用户可直接在仓库目录执行 `git pull`）：
 
 ```powershell
 $agydex = Join-Path $env:LOCALAPPDATA 'AgyDex\install\launcher.mjs'

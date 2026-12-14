@@ -185,3 +185,43 @@ test('signed Windows installs keep a stable launcher and config across upgrade a
   const agy = execFileSync(process.execPath, [...nodeFlags, launcher], {input: toolList, env, encoding: 'utf8'});
   assert.ok(JSON.parse(agy).result.tools.some(tool => tool.name === 'ask_codex'));
 });
+
+test('stageRelease with allowRunning switches versions and preserves older version directories while a lease is live', {timeout: 25_000}, async t => {
+  const base = await fs.mkdtemp(path.join(os.tmpdir(), 'bridge live-update '));
+  t.after(() => fs.rm(base, {recursive: true, force: true}));
+  const root = path.join(base, 'AgyDex', 'install');
+  const launcher = path.join(root, 'launcher.mjs');
+  const env = {...process.env, LOCALAPPDATA: base};
+  const {privateKey, publicKey} = generateKeyPairSync('ed25519');
+  const payload = await readRuntime(source);
+  const signed = (version: string) => {
+    const files = new Map(payload);
+    files.set('package.json', Buffer.from(JSON.stringify({name: 'agydex', type: 'module', version})));
+    return makeBundle(version, files, privateKey);
+  };
+  const options = {root, home: base, key: publicKey};
+
+  await stageRelease(...signed('0.1.0'), '0.1.0', options);
+  const host = spawn(process.execPath, [...nodeFlags, launcher, '--client=codex'], {env, stdio: ['pipe', 'pipe', 'ignore']});
+  const closed = once(host, 'exit');
+  const lines = createInterface({input: host.stdout});
+  try {
+    host.stdin.write(toolList);
+    const [line] = await once(lines, 'line');
+    assert.ok(JSON.parse(line).result.tools.some(tool => tool.name === 'ask_agy'));
+
+    // Without allowRunning, staging still refuses while a host holds a lease.
+    await assert.rejects(stageRelease(...signed('0.1.1'), '0.1.1', options), /close_both_hosts_and_dashboard/);
+
+    // With allowRunning, upgrading through 0.1.1 -> 0.1.2 succeeds and keeps 0.1.0 intact for the running process.
+    assert.equal(await stageRelease(...signed('0.1.1'), '0.1.1', {...options, allowRunning: true}), '0.1.1');
+    assert.equal(await stageRelease(...signed('0.1.2'), '0.1.2', {...options, allowRunning: true}), '0.1.2');
+    assert.deepEqual(await readVersion(root), {current: '0.1.2', previous: '0.1.1'});
+    assert.ok((await fs.stat(versionDir(root, '0.1.0'))).isDirectory());
+    assert.ok((await fs.stat(versionDir(root, '0.1.1'))).isDirectory());
+    assert.ok((await fs.stat(versionDir(root, '0.1.2'))).isDirectory());
+  } finally {
+    host.stdin.end();
+    await closed;
+  }
+});

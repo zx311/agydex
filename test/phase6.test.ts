@@ -2,8 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import path from 'node:path';
 import os from 'node:os';
-import {randomUUID} from 'node:crypto';
-import {spawn} from 'node:child_process';
+import {generateKeyPairSync, randomUUID} from 'node:crypto';
+import {execFileSync, spawn} from 'node:child_process';
 import {once} from 'node:events';
 import http from 'node:http';
 import * as fs from 'node:fs/promises';
@@ -17,13 +17,16 @@ import {
   inspectLock, inspectPluginStatus, inspectRegisteredNode, readCompat, runDoctor,
   verifyAgyCompat, verifyCodexCompat, writeCompat
 } from '../src/compat.ts';
-import {resolvedNodeExe} from '../launcher.mjs';
+import {readVersion, resolvedNodeExe, versionDir} from '../launcher.mjs';
 import {listTranscripts, readTranscript} from '../src/transcripts.ts';
 import {dashboardPath, startDashboard} from '../src/dashboard-server.ts';
 import {discoverModels, readCodexContextWindows} from '../src/models.ts';
 import {delegate} from '../src/bridge.ts';
 import {writeBindings, bindingKey, withBindingsLock, writeActiveRun, readActiveRuns, clearActiveRun} from '../src/state.ts';
 import {serve} from '../antigravity-mcp.ts';
+import {makeBundle, readRuntime} from '../scripts/release.mjs';
+import {bundleName, signatureName} from '../src/release-format.mjs';
+import {stageRelease} from '../src/release-update.ts';
 
 test('dynamic version tracking records upgrades and fails closed when required flags disappear', async t => {
   const base = await fs.mkdtemp(path.join(os.tmpdir(), 'bridge-compat-'));
@@ -908,8 +911,11 @@ test('local Web Dashboard enforces token/origin auth, saves config, manages bind
   assert.match(dashboardHtml, /<section id="view-doctor"[^>]*\bhidden\b/);
   assert.match(dashboardHtml, /id="bridge-version"/);
   assert.match(dashboardHtml, /id="btn-check-update"[^>]*>检查更新/);
+  assert.match(dashboardHtml, /id="btn-apply-update"[^>]*>一键更新/);
+  assert.match(dashboardHtml, /id="release-update-note"/);
   assert.match(dashboardHtml, /id="release-status" role="status"/);
   assert.match(dashboardHtml, /formatUpgradeCommand\(release\.nodeExe\)/);
+  assert.match(dashboardHtml, /api\('\/api\/version\/update', \{method: 'POST', body: '\{\}'\}\)/);
   for (const id of ['tx-show-tools', 'tx-show-system']) {
     const toggle = dashboardHtml.match(new RegExp(`<input\\b[^>]*id="${id}"[^>]*>`))?.[0];
     assert.ok(toggle);
@@ -1204,7 +1210,8 @@ test('dashboard exchanges launch tickets for path-scoped cookies with port-speci
   }
 
   const writes = [
-    ['POST', '/api/version/check'], ['POST', '/api/doctor/refresh'], ['POST', '/api/doctor/ack-version-change'], ['POST', '/api/config/app-server'],
+    ['POST', '/api/version/check'], ['POST', '/api/version/update'], ['POST', '/api/doctor/refresh'],
+    ['POST', '/api/doctor/ack-version-change'], ['POST', '/api/config/app-server'],
     ['POST', '/api/bindings/reset'], ['POST', '/api/bindings/overrides'], ['POST', '/api/maintenance/clear-lock'],
     ['PUT', '/api/config'], ['PUT', '/api/instructions']
   ];
@@ -1851,6 +1858,265 @@ test('active runs expose live running status across transcripts and dashboard, p
   const afterRes = await (await fetch(dash.origin + '/api/transcripts?provider=codex', {headers})).json();
   assert.equal(afterRes.runningCount, 0);
   assert.equal(afterRes.items.some((item: any) => item.running), false);
+});
+
+test('dashboard one-click update fast-forwards Git source checkout, syncs AGY plugin, and guards active runs and dirty trees', {timeout: 25_000}, async t => {
+  const base = await fs.mkdtemp(path.join(os.tmpdir(), 'bridge-git-update-'));
+  t.after(() => fs.rm(base, {recursive: true, force: true}));
+  const bare = path.join(base, 'remote.git');
+  const seed = path.join(base, 'seed');
+  const checkout = path.join(base, 'checkout');
+  const home = path.join(base, 'home');
+  const state = path.join(base, 'state');
+  const git = (cwd: string, args: string[]) => execFileSync('git', [
+    '-c', 'init.defaultBranch=main', '-c', 'user.name=AgyDex Test', '-c', 'user.email=test@example.invalid',
+    '-c', 'commit.gpgsign=false', ...args
+  ], {cwd, encoding: 'utf8', stdio: 'pipe', windowsHide: true});
+
+  await fs.mkdir(bare, {recursive: true});
+  git(bare, ['init', '--bare']);
+  git(base, ['clone', bare, seed]);
+  await fs.mkdir(path.join(seed, '.agents', 'agents'), {recursive: true});
+  await fs.writeFile(path.join(seed, '.gitignore'), 'config.local.json\n');
+  await fs.writeFile(path.join(seed, 'package.json'), JSON.stringify({name: 'agydex', version: '0.2.3', type: 'module'}, null, 2) + '\n');
+  await fs.writeFile(path.join(seed, '.agents', 'agents', 'sub-codex.md'), 'sub-codex v0.2.3\n');
+  await fs.writeFile(path.join(seed, 'antigravity-mcp.ts'), '// entry v0.2.3\n');
+  git(seed, ['add', '.']);
+  git(seed, ['commit', '-m', 'v0.2.3']);
+  git(seed, ['push', '-u', 'origin', 'HEAD:main']);
+
+  git(base, ['clone', '-b', 'main', bare, checkout]);
+  // Ignored config.local.json in source directory must never trigger git_dirty_worktree.
+  await fs.writeFile(path.join(checkout, 'config.local.json'), '{"adapter":"auto"}\n');
+
+  const pluginDir = path.join(home, '.gemini', 'config', 'plugins', 'agydex');
+  await fs.mkdir(path.join(pluginDir, 'agents'), {recursive: true});
+  await fs.writeFile(path.join(pluginDir, 'plugin.json'), JSON.stringify({name: 'agydex', version: '0.2.3'}, null, 2) + '\n');
+  await fs.writeFile(path.join(pluginDir, 'agents', 'sub-codex.md'), 'sub-codex v0.2.3\n');
+  await fs.writeFile(path.join(pluginDir, 'mcp_config.json'), JSON.stringify({
+    mcpServers: {codex: {command: resolvedNodeExe(), args: ['--experimental-strip-types', path.join(checkout, 'antigravity-mcp.ts')]}}
+  }, null, 2) + '\n');
+
+  // Publish v0.2.4 to local bare remote.
+  await fs.writeFile(path.join(seed, 'package.json'), JSON.stringify({name: 'agydex', version: '0.2.4', type: 'module'}, null, 2) + '\n');
+  await fs.writeFile(path.join(seed, '.agents', 'agents', 'sub-codex.md'), 'sub-codex v0.2.4\n');
+  git(seed, ['add', '.']);
+  git(seed, ['commit', '-m', 'v0.2.4']);
+  git(seed, ['push', 'origin', 'main']);
+
+  const dash = await startDashboard({repoRoot: checkout, home, state});
+  t.after(() => dash.close());
+  const writeHeaders = {'X-Bridge-Token': dash.token, Origin: dash.origin, 'Content-Type': 'application/json'};
+
+  const initial = await (await fetch(dash.origin + '/api/version', {headers: {'X-Bridge-Token': dash.token}})).json();
+  assert.equal(initial.current, '0.2.3');
+  assert.equal(initial.managed, false);
+  assert.equal(initial.updateMode, 'git');
+  assert.equal(initial.restartRequired, false);
+
+  // Rejects unexpected payload fields.
+  const badBody = await fetch(dash.origin + '/api/version/update', {method: 'POST', headers: writeHeaders, body: JSON.stringify({force: true})});
+  assert.equal(badBody.status, 400);
+  assert.deepEqual(await badBody.json(), {error: 'invalid_arguments'});
+
+  // Blocks update while an active delegation run is in progress.
+  const activeId = randomUUID();
+  await writeActiveRun(state, {
+    runId: activeId, pid: process.pid, provider: 'codex', mode: 'ask', scope: 'ro',
+    projectRoot: checkout, startedAt: new Date().toISOString()
+  });
+  const busyRes = await fetch(dash.origin + '/api/version/update', {method: 'POST', headers: writeHeaders, body: '{}'});
+  assert.equal(busyRes.status, 409);
+  assert.deepEqual(await busyRes.json(), {error: 'active_runs_in_progress'});
+  await clearActiveRun(state, activeId);
+
+  // Blocks update when tracked files have uncommitted edits.
+  await fs.writeFile(path.join(checkout, 'antigravity-mcp.ts'), '// local dirty edit\n');
+  const dirtyRes = await fetch(dash.origin + '/api/version/update', {method: 'POST', headers: writeHeaders, body: '{}'});
+  assert.equal(dirtyRes.status, 400);
+  assert.deepEqual(await dirtyRes.json(), {error: 'git_dirty_worktree'});
+  await fs.writeFile(path.join(checkout, 'antigravity-mcp.ts'), '// entry v0.2.3\n');
+
+  // Performs fast-forward update and syncs AGY plugin manifest & sub-codex.md.
+  const okRes = await fetch(dash.origin + '/api/version/update', {method: 'POST', headers: writeHeaders, body: '{}'});
+  assert.equal(okRes.status, 200);
+  const updated = await okRes.json();
+  assert.equal(updated.mode, 'git');
+  assert.equal(updated.updated, true);
+  assert.equal(updated.previousVersion, '0.2.3');
+  assert.equal(updated.currentVersion, '0.2.4');
+  assert.equal(updated.pluginSynced, true);
+  assert.equal(updated.restartRequired, true);
+  assert.equal(JSON.parse(await fs.readFile(path.join(checkout, 'package.json'), 'utf8')).version, '0.2.4');
+  assert.equal(JSON.parse(await fs.readFile(path.join(pluginDir, 'plugin.json'), 'utf8')).version, '0.2.4');
+  assert.equal(await fs.readFile(path.join(pluginDir, 'agents', 'sub-codex.md'), 'utf8'), 'sub-codex v0.2.4\n');
+
+  const afterVersion = await (await fetch(dash.origin + '/api/version', {headers: {'X-Bridge-Token': dash.token}})).json();
+  assert.equal(afterVersion.current, '0.2.4');
+  assert.equal(afterVersion.restartRequired, true);
+
+  // Second call when already at upstream HEAD is a clean no-op.
+  const noopRes = await fetch(dash.origin + '/api/version/update', {method: 'POST', headers: writeHeaders, body: '{}'});
+  assert.equal(noopRes.status, 200);
+  const noop = await noopRes.json();
+  assert.equal(noop.updated, false);
+  assert.equal(noop.currentVersion, '0.2.4');
+  assert.equal(noop.restartRequired, true);
+
+  // Diverged local commit refuses non-fast-forward merge.
+  await fs.writeFile(path.join(checkout, 'antigravity-mcp.ts'), '// local commit\n');
+  git(checkout, ['add', 'antigravity-mcp.ts']);
+  git(checkout, ['commit', '-m', 'local diverge']);
+  await fs.writeFile(path.join(seed, 'package.json'), JSON.stringify({name: 'agydex', version: '0.2.5', type: 'module'}, null, 2) + '\n');
+  git(seed, ['add', 'package.json']);
+  git(seed, ['commit', '-m', 'v0.2.5']);
+  git(seed, ['push', 'origin', 'main']);
+  const divergedRes = await fetch(dash.origin + '/api/version/update', {method: 'POST', headers: writeHeaders, body: '{}'});
+  assert.equal(divergedRes.status, 400);
+  assert.deepEqual(await divergedRes.json(), {error: 'git_not_fast_forward'});
+
+  // Non-Git directory reports updateMode: 'none' and returns 400 update_unsupported.
+  const plainDir = path.join(base, 'plain-source');
+  await fs.mkdir(plainDir, {recursive: true});
+  await fs.writeFile(path.join(plainDir, 'package.json'), JSON.stringify({name: 'agydex', version: '0.2.3', type: 'module'}) + '\n');
+  const plainDash = await startDashboard({repoRoot: plainDir, home, state});
+  t.after(() => plainDash.close());
+  const plainVer = await (await fetch(plainDash.origin + '/api/version', {headers: {'X-Bridge-Token': plainDash.token}})).json();
+  assert.equal(plainVer.updateMode, 'none');
+  const unsupported = await fetch(plainDash.origin + '/api/version/update', {
+    method: 'POST', headers: {'X-Bridge-Token': plainDash.token, Origin: plainDash.origin, 'Content-Type': 'application/json'}, body: '{}'
+  });
+  assert.equal(unsupported.status, 400);
+  assert.deepEqual(await unsupported.json(), {error: 'update_unsupported'});
+
+  // Missing git binary returns 400 git_not_found, and concurrent requests return 409 update_in_progress.
+  const noGitDash = await startDashboard({repoRoot: checkout, home, state, gitExe: null});
+  t.after(() => noGitDash.close());
+  const noGit = await fetch(noGitDash.origin + '/api/version/update', {
+    method: 'POST', headers: {'X-Bridge-Token': noGitDash.token, Origin: noGitDash.origin, 'Content-Type': 'application/json'}, body: '{}'
+  });
+  assert.equal(noGit.status, 400);
+  assert.deepEqual(await noGit.json(), {error: 'git_not_found'});
+
+  const gate = Promise.withResolvers<void>();
+  const slowDash = await startDashboard({
+    repoRoot: checkout, home, state, gitExe: 'mock-git',
+    gitInvoke: async () => {
+      await gate.promise;
+      return {stdout: '', stderr: '', exitCode: 1, reason: ''};
+    }
+  });
+  t.after(() => { gate.resolve(); return slowDash.close(); });
+  const slowHeaders = {'X-Bridge-Token': slowDash.token, Origin: slowDash.origin, 'Content-Type': 'application/json'};
+  const firstUpdate = fetch(slowDash.origin + '/api/version/update', {method: 'POST', headers: slowHeaders, body: '{}'});
+  await delay(30);
+  const secondUpdate = await fetch(slowDash.origin + '/api/version/update', {method: 'POST', headers: slowHeaders, body: '{}'});
+  assert.equal(secondUpdate.status, 409);
+  assert.deepEqual(await secondUpdate.json(), {error: 'update_in_progress'});
+  gate.resolve();
+  assert.equal((await firstUpdate).status, 400);
+});
+
+test('dashboard one-click update applies signed managed release while host lease is active and rejects tampered bundles', {timeout: 25_000}, async t => {
+  const repoSource = path.resolve(fileURLToPath(new URL('..', import.meta.url)));
+  const base = await fs.mkdtemp(path.join(os.tmpdir(), 'bridge-managed-update-'));
+  t.after(() => fs.rm(base, {recursive: true, force: true}));
+  const root = path.join(base, 'AgyDex', 'install');
+  const launcher = path.join(root, 'launcher.mjs');
+  const state = path.join(base, 'AgyDex');
+  const env = {...process.env, LOCALAPPDATA: base};
+  const {privateKey, publicKey} = generateKeyPairSync('ed25519');
+  const payload = await readRuntime(repoSource);
+  const signed = (version: string) => {
+    const files = new Map(payload);
+    files.set('package.json', Buffer.from(JSON.stringify({name: 'agydex', type: 'module', version})));
+    return makeBundle(version, files, privateKey);
+  };
+
+  await stageRelease(...signed('0.1.0'), '0.1.0', {root, home: base, key: publicKey});
+  const [bundleV11, sigV11] = signed('0.1.1');
+  const [bundleV12, sigV12] = signed('0.1.2');
+  const tamperedSig = Buffer.from(sigV12);
+  tamperedSig[0] ^= 1;
+  let servedLatest = '0.1.1';
+  let serveTampered = false;
+
+  const mockFetch: typeof fetch = async input => {
+    const url = String(input);
+    if (url === 'https://api.github.com/repos/zx311/agydex/releases/latest') {
+      return Response.json({
+        tag_name: 'v' + servedLatest,
+        assets: [bundleName, signatureName].map(name => ({name}))
+      });
+    }
+    if (url === `https://github.com/zx311/agydex/releases/download/v0.1.1/${bundleName}`) return new Response(bundleV11);
+    if (url === `https://github.com/zx311/agydex/releases/download/v0.1.1/${signatureName}`) return new Response(sigV11);
+    if (url === `https://github.com/zx311/agydex/releases/download/v0.1.2/${bundleName}`) return new Response(bundleV12);
+    if (url === `https://github.com/zx311/agydex/releases/download/v0.1.2/${signatureName}`) return new Response(serveTampered ? tamperedSig : sigV12);
+    return new Response(null, {status: 404});
+  };
+
+  const host = spawn(process.execPath, ['--experimental-strip-types', launcher, '--client=codex'], {env, stdio: ['pipe', 'pipe', 'ignore']});
+  const closed = once(host, 'exit');
+  const lines = createInterface({input: host.stdout});
+  try {
+    host.stdin.write(JSON.stringify({jsonrpc: '2.0', id: 1, method: 'tools/list'}) + '\n');
+    const [line] = await once(lines, 'line');
+    assert.ok(JSON.parse(line).result.tools.some((tool: any) => tool.name === 'ask_agy'));
+
+    const dash = await startDashboard({
+      repoRoot: versionDir(root, '0.1.0'),
+      installRoot: root,
+      home: base,
+      state,
+      releaseKey: publicKey,
+      releaseFetch: mockFetch
+    });
+    t.after(() => dash.close());
+    const auth = {'X-Bridge-Token': dash.token};
+    const writeHeaders = {...auth, Origin: dash.origin, 'Content-Type': 'application/json'};
+
+    const initial = await (await fetch(dash.origin + '/api/version', {headers: auth})).json();
+    assert.equal(initial.current, '0.1.0');
+    assert.equal(initial.managed, true);
+    assert.equal(initial.updateMode, 'release');
+    assert.equal(initial.restartRequired, false);
+
+    const res = await fetch(dash.origin + '/api/version/update', {method: 'POST', headers: writeHeaders, body: '{}'});
+    assert.equal(res.status, 200);
+    const updated = await res.json();
+    assert.deepEqual(updated, {
+      mode: 'release',
+      updated: true,
+      previousVersion: '0.1.0',
+      currentVersion: '0.1.1',
+      latest: '0.1.1',
+      restartRequired: true
+    });
+    assert.deepEqual(await readVersion(root), {current: '0.1.1', previous: '0.1.0'});
+    assert.ok((await fs.stat(versionDir(root, '0.1.0'))).isDirectory());
+
+    const after = await (await fetch(dash.origin + '/api/version', {headers: auth})).json();
+    assert.equal(after.current, '0.1.1');
+    assert.equal(after.restartRequired, true);
+
+    // Repeat update when already on latest returns updated: false.
+    const repeat = await (await fetch(dash.origin + '/api/version/update', {method: 'POST', headers: writeHeaders, body: '{}'})).json();
+    assert.equal(repeat.updated, false);
+    assert.equal(repeat.currentVersion, '0.1.1');
+    assert.equal(repeat.restartRequired, true);
+
+    // Tampered signature for v0.1.2 fails closed and leaves v0.1.1 active.
+    servedLatest = '0.1.2';
+    serveTampered = true;
+    const tampered = await fetch(dash.origin + '/api/version/update', {method: 'POST', headers: writeHeaders, body: '{}'});
+    assert.equal(tampered.status, 400);
+    assert.deepEqual(await tampered.json(), {error: 'invalid_release_signature'});
+    assert.deepEqual(await readVersion(root), {current: '0.1.1', previous: '0.1.0'});
+  } finally {
+    host.stdin.end();
+    await closed;
+  }
 });
 
 

@@ -47,7 +47,7 @@ No tool names or flags to memorize—just state **who does what, what may be edi
 
 ### 2. Download & Install
 
-Download the latest Windows ZIP from [GitHub Releases](https://github.com/zx311/agydex/releases/latest) and extract it. Open PowerShell in the extracted folder and run:
+Download the latest Windows release archive `agydex-vX.Y.Z-windows.zip` (not GitHub's `Source code` archive) from [GitHub Releases](https://github.com/zx311/agydex/releases/latest) and extract it. Open PowerShell in the extracted folder and run:
 
 ```powershell
 node setup.mjs doctor
@@ -67,7 +67,7 @@ The first time you delegate a task, AgyDex returns a local dashboard link. You c
 | **Delegations** | View full cross-agent transcripts, live running status, models used, reasoning effort, and context usage. |
 | **Settings** | Switch default models and reasoning effort, configure dashboard launch behavior, and edit cross-project preferences. |
 | **Sessions** | Inspect project session bindings and reset a project's delegated context in one click. |
-| **Environment & Version** | Check your AgyDex version, look for updates, inspect dependencies, and clear stale locks. |
+| **Environment & Version** | Check your AgyDex version, look for updates and apply one-click updates (for both Release ZIP and Git source installs), inspect dependencies, and clear stale locks. |
 | **Logs** | View run timestamps and statuses (metadata only—**prompts and replies are never saved**). |
 
 ## 🔒 Privacy & Security
@@ -79,7 +79,9 @@ The first time you delegate a task, AgyDex returns a local dashboard link. You c
 
 ## 🔄 Update, Rollback & Uninstall
 
-You can check for updates and copy the upgrade command from **Settings → Environment & Version** in the dashboard, or run these commands in PowerShell (close Codex, Antigravity, and any standalone dashboard before updating or rolling back):
+In the dashboard under **Settings → Environment & Version**, click **Check for updates** and then click the one-click update button when a new release is available (Release ZIP installs verify the official Ed25519 signature automatically; Git source installs run a safe `git pull --ff-only` and sync the AGY plugin—reopen Codex, Antigravity, and any standalone dashboard afterward).
+
+For Release ZIP installs, you can also run these commands manually in PowerShell (close Codex, Antigravity, and any standalone dashboard before updating or rolling back; Git source installs can also update directly with `git pull` in the repo folder):
 
 ```powershell
 $agydex = Join-Path $env:LOCALAPPDATA 'AgyDex\install\launcher.mjs'
