@@ -11,9 +11,10 @@ import {session} from './bridge.ts';
 import {readSharedInstructions, writeSharedInstructions, sharedInstructionsPath, SHARED_INSTRUCTIONS_MAX_CHARS} from './instructions.ts';
 import {listTranscripts, readTranscript, type TranscriptProvider, type TranscriptRoots} from './transcripts.ts';
 import {discoverModels, readCodexContextWindows} from './models.ts';
-import {bridgeConfig, isManaged, resolvedNodeExe} from '../launcher.mjs';
-import {repository} from './release-format.mjs';
-import {checkForRelease, versionOf} from './release-update.ts';
+import {bridgeConfig, installRoot, isManaged, readVersion, resolvedNodeExe, validVersion} from '../launcher.mjs';
+import {openBundle, repository} from './release-format.mjs';
+import {checkForRelease, detectUpdateMode, fetchRelease, stageRelease, updateSourceRepo, versionOf} from './release-update.ts';
+import type {run} from './runner.ts';
 
 const uiHtmlPath = fileURLToPath(new URL('./dashboard-ui.html', import.meta.url));
 const repoRootDefault = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -25,12 +26,16 @@ export interface DashboardOptions {
   port?: number;
   state?: string;
   repoRoot?: string;
+  installRoot?: string;
   configPath?: URL;
   transcriptRoots?: TranscriptRoots;
   home?: string;
   appServerLogin?: typeof authenticateAppServerHome;
   discoverModels?: typeof discoverModels;
   releaseFetch?: typeof fetch;
+  releaseKey?: Parameters<typeof openBundle>[3];
+  gitExe?: string | null;
+  gitInvoke?: typeof run;
 }
 
 export interface DashboardHandle {
@@ -147,10 +152,17 @@ export async function startDashboard(options: DashboardOptions = {}): Promise<Da
   const launchTickets = new Map<string, number>();
   const uiHtml = await fs.readFile(uiHtmlPath, 'utf8');
 
+  const managedRoot = options.installRoot ?? installRoot();
+  const managed = options.installRoot
+    ? validVersion(path.basename(repoRoot)) && path.relative(path.join(managedRoot, 'versions'), path.dirname(repoRoot)) === ''
+    : isManaged(repoRoot);
   let cachedDoctor: ReturnType<typeof runDoctor> | undefined;
   let cachedModels: ReturnType<typeof discoverModels> | undefined;
   let releaseCheck: ReturnType<typeof latestRelease> | undefined;
+  let releaseUpdate: AbortController | undefined;
   let appServerSetup: AbortController | undefined;
+  let bootVersion: string | undefined;
+  let updatedInSession = false;
   let actualPort = options.port ?? 0;
   let configWrites = Promise.resolve();
   function refreshDoctor(acknowledgeVersionChanges = false) {
@@ -167,17 +179,27 @@ export async function startDashboard(options: DashboardOptions = {}): Promise<Da
   }
 
   async function currentRelease() {
-    const version = await versionOf(repoRoot).catch(error => {
-      if (repoRoot !== repoRootDefault && error.code === 'ENOENT') return versionOf(repoRootDefault);
+    let effectiveRoot = repoRoot;
+    const runningVersion = await versionOf(repoRoot).catch(error => {
+      if (repoRoot !== repoRootDefault && error.code === 'ENOENT') {
+        effectiveRoot = repoRootDefault;
+        return versionOf(repoRootDefault);
+      }
       throw error;
     });
-    return {current: version, managed: isManaged(repoRoot), nodeExe: resolvedNodeExe()};
+    bootVersion ??= runningVersion;
+    const current = managed
+      ? (await readVersion(managedRoot).catch(() => null))?.current ?? runningVersion
+      : runningVersion;
+    const updateMode = await detectUpdateMode(effectiveRoot, managed);
+    const restartRequired = updatedInSession || current !== bootVersion;
+    return {current, managed, nodeExe: resolvedNodeExe(), updateMode, restartRequired};
   }
 
   async function latestRelease() {
-    const {current, managed, nodeExe} = await currentRelease();
-    const result = await checkForRelease(current, options.releaseFetch);
-    return {...result, managed, nodeExe, releaseUrl: `https://github.com/${repository}/releases/tag/v${result.latest}`};
+    const local = await currentRelease();
+    const result = await checkForRelease(local.current, options.releaseFetch);
+    return {...local, ...result, releaseUrl: `https://github.com/${repository}/releases/tag/v${result.latest}`};
   }
 
   const instructionsResponse = (enabled: boolean, saved: Awaited<ReturnType<typeof readSharedInstructions>>) => ({
@@ -271,6 +293,113 @@ export async function startDashboard(options: DashboardOptions = {}): Promise<Da
           json(res, 502, {error: 'update_check_failed'});
         } finally {
           if (releaseCheck === pending) releaseCheck = undefined;
+        }
+        return;
+      }
+      if (pathname === '/api/version/update' && req.method === 'POST') {
+        const body = await readJsonBody(req, 1024).catch(() => null);
+        if (!body || typeof body !== 'object' || Array.isArray(body) || Object.keys(body).length) {
+          json(res, 400, {error: 'invalid_arguments'});
+          return;
+        }
+        if (releaseUpdate) {
+          json(res, 409, {error: 'update_in_progress'});
+          return;
+        }
+        const controller = new AbortController();
+        releaseUpdate = controller;
+        try {
+          const ensureIdle = async () => {
+            const active = await readActiveRuns(state);
+            if (active.length > 0) throw Error('active_runs_in_progress');
+          };
+          await ensureIdle();
+          const local = await currentRelease();
+          const updateMode = await detectUpdateMode(repoRoot, managed);
+          if (updateMode === 'none') {
+            json(res, 400, {error: 'update_unsupported'});
+            return;
+          }
+          if (updateMode === 'release') {
+            let status: Awaited<ReturnType<typeof checkForRelease>>;
+            try {
+              status = await checkForRelease(local.current, options.releaseFetch);
+            } catch (error) {
+              if (['invalid_latest_release', 'incomplete_latest_release'].includes(error.message)) throw error;
+              throw Error('update_check_failed');
+            }
+            if (!status.updateAvailable) {
+              if (!res.destroyed) {
+                json(res, 200, {
+                  mode: 'release',
+                  updated: false,
+                  previousVersion: local.current,
+                  currentVersion: local.current,
+                  latest: status.latest,
+                  restartRequired: local.restartRequired
+                });
+              }
+              return;
+            }
+            let bundle: Buffer, signature: Buffer;
+            try {
+              [bundle, signature] = await fetchRelease(status.latest, options.releaseFetch);
+            } catch (error) {
+              throw Error(error.message === 'release_download_too_large' ? error.message : 'release_download_failed');
+            }
+            const installed = await stageRelease(bundle, signature, status.latest, {
+              root: managedRoot,
+              home: options.home,
+              key: options.releaseKey,
+              allowRunning: true,
+              beforeSwitch: ensureIdle
+            });
+            updatedInSession = true;
+            cachedDoctor = undefined;
+            releaseCheck = undefined;
+            if (!res.destroyed) {
+              json(res, 200, {
+                mode: 'release',
+                updated: true,
+                previousVersion: local.current,
+                currentVersion: installed,
+                latest: status.latest,
+                restartRequired: true
+              });
+            }
+            return;
+          }
+          const gitResult = await updateSourceRepo(repoRoot, {
+            home: options.home,
+            signal: controller.signal,
+            gitExe: options.gitExe,
+            invoke: options.gitInvoke,
+            beforeMerge: ensureIdle
+          });
+          if (gitResult.updated) {
+            updatedInSession = true;
+            cachedDoctor = undefined;
+            releaseCheck = undefined;
+          }
+          if (!res.destroyed) {
+            json(res, 200, {
+              ...gitResult,
+              restartRequired: updatedInSession || gitResult.currentVersion !== bootVersion
+            });
+          }
+        } catch (error) {
+          const msg = error?.message ?? '';
+          const statusCode = ['update_in_progress', 'active_runs_in_progress', 'install_busy_retry'].includes(msg) ? 409 :
+            ['update_check_failed', 'git_fetch_failed', 'release_download_failed', 'release_download_too_large'].includes(msg) ? 502 :
+            ['update_unsupported', 'git_not_found', 'source_not_git_repo', 'git_detached_head', 'git_no_upstream',
+              'git_dirty_worktree', 'git_not_fast_forward', 'git_merge_failed', 'release_downgrade_use_rollback',
+              'release_directory_conflict', 'invalid_release_signature', 'invalid_release_bundle',
+              'invalid_release_file', 'incomplete_release', 'incomplete_latest_release', 'invalid_latest_release',
+              'release_startup_check_failed', 'cancelled', 'timed_out'].includes(msg) ? 400 : 500;
+          const safeError = statusCode === 500 ? 'update_failed' : msg;
+          if (!res.destroyed) json(res, statusCode, {error: safeError});
+        } finally {
+          if (releaseUpdate === controller) releaseUpdate = undefined;
         }
         return;
       }
@@ -513,6 +642,7 @@ export async function startDashboard(options: DashboardOptions = {}): Promise<Da
     issueLaunchUrl,
     close: () => {
       appServerSetup?.abort();
+      releaseUpdate?.abort();
       return new Promise<void>(resolve => {
         server.close(() => resolve());
         server.closeIdleConnections?.();

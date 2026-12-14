@@ -1,11 +1,13 @@
 import path from 'node:path';
 import os from 'node:os';
+import {readFileSync} from 'node:fs';
 import {spawn, type ChildProcessWithoutNullStreams} from 'node:child_process';
 import {StringDecoder} from 'node:string_decoder';
 import {childEnv, failure, run, terminateTree} from '../runner.ts';
 import {decide} from './agy-guard.mjs';
 import type {BridgeAdapter, ExecRequest} from './types.ts';
 
+const bridgeVersion = JSON.parse(readFileSync(new URL('../../package.json', import.meta.url), 'utf8')).version;
 const byteLimit = 8 * 1024 * 1024;
 const uuid = /^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i;
 
@@ -269,7 +271,7 @@ export class AgyAcpAdapter implements BridgeAdapter {
         const hello = await client.request('initialize', {
           protocolVersion: 1,
           clientCapabilities: {fs: {readTextFile: false, writeTextFile: false}, terminal: false},
-          clientInfo: {name: 'agydex', version: '0.2.3'}
+          clientInfo: {name: 'agydex', version: bridgeVersion}
         });
         if (typeof hello?.agentInfo?.name !== 'string') throw Error('agy_acp_unavailable');
         this.supportsLoad = !!(hello?.agentCapabilities?.loadSession || hello?.agentCapabilities?.sessionCapabilities?.load);

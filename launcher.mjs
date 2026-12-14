@@ -68,18 +68,20 @@ export async function withInstallLock(root, work) {
   }
 }
 
-export async function requireStopped(root) {
+export async function hasRunningLeases(root) {
   const dir = path.join(root, 'running');
   const markers = await fs.readdir(dir).catch(error => {
     if (error.code === 'ENOENT') return [];
     throw error;
   });
-  if (!markers.length) return;
+  if (!markers.length) return false;
   const key = await rootKey(root);
+  let alive = false;
   for (const marker of markers) {
     if (/^[1-9]\d*-[0-9a-f]{12}$/.test(marker)) {
       if (await leaseAlive(leaseEndpoint(key, marker))) {
-        throw Error('close_both_hosts_and_dashboard_before_switching');
+        alive = true;
+        continue;
       }
       await fs.unlink(path.join(dir, marker)).catch(error => {
         if (error.code !== 'ENOENT') throw error;
@@ -89,7 +91,8 @@ export async function requireStopped(root) {
     if (!/^[1-9]\d*$/.test(marker) || !Number.isSafeInteger(Number(marker))) throw Error('invalid_install_lease');
     try {
       process.kill(Number(marker), 0);
-      throw Error('close_both_hosts_and_dashboard_before_switching');
+      alive = true;
+      continue;
     } catch (error) {
       if (error.code !== 'ESRCH') throw error;
     }
@@ -97,6 +100,11 @@ export async function requireStopped(root) {
       if (error.code !== 'ENOENT') throw error;
     });
   }
+  return alive;
+}
+
+export async function requireStopped(root) {
+  if (await hasRunningLeases(root)) throw Error('close_both_hosts_and_dashboard_before_switching');
 }
 
 async function launch() {

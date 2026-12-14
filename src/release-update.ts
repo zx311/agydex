@@ -1,8 +1,9 @@
 import {randomUUID} from 'node:crypto';
+import {realpathSync} from 'node:fs';
 import * as fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import {activeFile, installRoot, readVersion, requireStopped, resolvedNodeExe, validVersion, versionDir, withInstallLock} from '../launcher.mjs';
+import {activeFile, bridgeEntry, hasRunningLeases, installRoot, isManaged, readVersion, requireStopped, resolvedNodeExe, validVersion, versionDir, withInstallLock} from '../launcher.mjs';
 import {bundleName, downloadLimit, openBundle, repository, signatureName} from './release-format.mjs';
 import {childEnv, run} from './runner.ts';
 
@@ -84,7 +85,13 @@ async function atomicWrite(file: string, data: string | Buffer) {
   const temporary = file + '.' + randomUUID() + '.tmp';
   try {
     await fs.writeFile(temporary, data, {flag: 'wx', mode: 0o600});
-    await fs.rename(temporary, file);
+    for (let attempt = 0; ; attempt++) {
+      try { await fs.rename(temporary, file); break; }
+      catch (error) {
+        if (process.platform !== 'win32' || attempt >= 3 || !['EPERM', 'EACCES', 'EBUSY'].includes(error.code)) throw error;
+        await new Promise(resolve => setTimeout(resolve, 25 * (attempt + 1)));
+      }
+    }
   } finally {
     await fs.rm(temporary, {force: true});
   }
@@ -248,6 +255,7 @@ export async function stageRelease(raw: Buffer, signature: Buffer, expected: str
   root?: string;
   home?: string;
   key?: Parameters<typeof openBundle>[3];
+  allowRunning?: boolean;
   beforeSwitch?: () => Promise<void>;
 } = {}) {
   const release = openBundle(raw, signature, expected, options.key);
@@ -267,7 +275,9 @@ export async function stageRelease(raw: Buffer, signature: Buffer, expected: str
     }
     await smoke(staged);
     await withInstallLock(root, async () => {
-      await requireStopped(root);
+      const keepExistingVersions = options.allowRunning
+        ? await hasRunningLeases(root)
+        : (await requireStopped(root), false);
       const active = await readVersion(root).catch(error => {
         if (missing(error)) return null;
         throw error;
@@ -298,7 +308,9 @@ export async function stageRelease(raw: Buffer, signature: Buffer, expected: str
       if (active?.current !== release.version) {
         const next = {current: release.version, previous: active?.current ?? null};
         await replaceActive(root, next, options.home ?? os.homedir());
-        await pruneOldVersions(root, new Set([next.current, ...(next.previous ? [next.previous] : [])]));
+        if (!keepExistingVersions) {
+          await pruneOldVersions(root, new Set([next.current, ...(next.previous ? [next.previous] : [])]));
+        }
       } else {
         const launcherFile = path.join(root, 'launcher.mjs');
         const oldLauncher = await readOptional(launcherFile);
@@ -326,4 +338,220 @@ export async function rollback(root = installRoot(), home = os.homedir(), key?: 
     await replaceActive(root, {current: previous, previous: current}, home);
     return previous;
   });
+}
+
+export type UpdateMode = 'release' | 'git' | 'none';
+
+export interface SourceUpdateResult {
+  mode: 'git';
+  updated: boolean;
+  previousVersion: string;
+  currentVersion: string;
+  previousCommit: string;
+  currentCommit: string;
+  pluginSynced: boolean;
+}
+
+function canonicalPath(target: string) {
+  try { return realpathSync.native(target); }
+  catch { return realpathSync(target); }
+}
+
+function samePath(a: string, b: string) {
+  return path.relative(canonicalPath(a), canonicalPath(b)) === '';
+}
+
+function matchesEntryPath(candidate: string, entryFile: string) {
+  if (!path.isAbsolute(candidate)) return false;
+  if (path.relative(candidate, entryFile) === '') return true;
+  try { return samePath(candidate, entryFile); }
+  catch { return false; }
+}
+
+async function findGitExe(): Promise<string | undefined> {
+  const exe = process.platform === 'win32' ? 'git.exe' : 'git';
+  for (const dir of (process.env.PATH || '').split(path.delimiter).filter(item => path.isAbsolute(item))) {
+    const candidate = path.join(dir, exe);
+    if ((await fs.stat(candidate).catch(() => undefined))?.isFile()) return candidate;
+  }
+  return undefined;
+}
+
+export async function detectUpdateMode(repoRoot: string, managed = isManaged(repoRoot)): Promise<UpdateMode> {
+  if (managed) return 'release';
+  const gitEntry = await fs.lstat(path.join(repoRoot, '.git')).catch(error => {
+    if (missing(error)) return null;
+    throw error;
+  });
+  return gitEntry && (gitEntry.isDirectory() || gitEntry.isFile()) ? 'git' : 'none';
+}
+
+async function syncInstalledPlugin(sourceDir: string, entryFile: string, version: string, home: string): Promise<boolean> {
+  const plugin = path.join(home, '.gemini', 'config', 'plugins', 'agydex');
+  const pluginStat = await fs.lstat(plugin).catch(error => {
+    if (missing(error)) return null;
+    throw error;
+  });
+  if (!pluginStat?.isDirectory()) return false;
+  const mcpFile = path.join(plugin, 'mcp_config.json');
+  const mcpStat = await fs.lstat(mcpFile).catch(error => {
+    if (missing(error)) return null;
+    throw error;
+  });
+  if (!mcpStat?.isFile()) return false;
+  const registered = await fs.readFile(mcpFile, 'utf8').then(data => {
+    const args = JSON.parse(data)?.mcpServers?.codex?.args;
+    return Array.isArray(args) && args.some(arg => typeof arg === 'string' && matchesEntryPath(arg, entryFile));
+  }).catch(error => {
+    if (missing(error) || error instanceof SyntaxError) return false;
+    throw error;
+  });
+  if (!registered) return false;
+
+  const agentsDir = path.join(plugin, 'agents');
+  const agentsStat = await fs.lstat(agentsDir).catch(error => {
+    if (missing(error)) return null;
+    throw error;
+  });
+  if (agentsStat && !agentsStat.isDirectory()) return false;
+
+  const installedAgent = path.join(agentsDir, 'sub-codex.md');
+  const existingAgentStat = await fs.lstat(installedAgent).catch(error => {
+    if (missing(error)) return null;
+    throw error;
+  });
+  if (existingAgentStat && !existingAgentStat.isFile()) return false;
+
+  let synced = false;
+  const newAgent = await readOptional(path.join(sourceDir, '.agents', 'agents', 'sub-codex.md'));
+  const oldAgent = existingAgentStat ? await readOptional(installedAgent) : undefined;
+  if (newAgent && (!oldAgent || !oldAgent.equals(newAgent))) {
+    await fs.mkdir(agentsDir, {recursive: true});
+    await atomicWrite(installedAgent, newAgent);
+    synced = true;
+  }
+
+  const manifestFile = path.join(plugin, 'plugin.json');
+  const manifestStat = await fs.lstat(manifestFile).catch(error => {
+    if (missing(error)) return null;
+    throw error;
+  });
+  if (manifestStat?.isFile()) {
+    const oldManifest = await readOptional(manifestFile);
+    if (oldManifest) {
+      try {
+        const parsed = JSON.parse(oldManifest.toString('utf8'));
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed) && parsed.version !== version) {
+          const newManifest = Buffer.from(JSON.stringify({...parsed, version}, null, 2) + '\n', 'utf8');
+          await atomicWrite(manifestFile, newManifest);
+          synced = true;
+        }
+      } catch { /* Preserve an unreadable custom manifest rather than failing update. */ }
+    }
+  }
+  return synced;
+}
+
+export async function updateSourceRepo(repoRoot: string, options: {
+  home?: string;
+  signal?: AbortSignal;
+  gitExe?: string | null;
+  invoke?: typeof run;
+  beforeMerge?: () => Promise<void>;
+} = {}): Promise<SourceUpdateResult> {
+  const git = options.gitExe === undefined ? await findGitExe() : options.gitExe;
+  if (!git) throw Error('git_not_found');
+  const invoke = options.invoke ?? run;
+  const nullDev = process.platform === 'win32' ? 'NUL' : '/dev/null';
+  const env: NodeJS.ProcessEnv = {
+    ...childEnv('setup'),
+    GIT_TERMINAL_PROMPT: '0',
+    GCM_INTERACTIVE: 'never',
+    GIT_LFS_SKIP_SMUDGE: '1'
+  };
+  const baseArgs = [
+    '-c', 'core.fsmonitor=false',
+    '-c', 'core.hooksPath=' + nullDev,
+    '-c', 'protocol.ext.allow=never',
+    '-c', 'submodule.recurse=false',
+    '-C', repoRoot
+  ];
+  const execGit = async (extra: string[], timeoutMs = 15_000) => {
+    const res = await invoke(git, [...baseArgs, ...extra], '', repoRoot, env, timeoutMs, options.signal);
+    if (res.reason) throw Error(res.reason);
+    return res;
+  };
+
+  const top = await execGit(['--no-optional-locks', 'rev-parse', '--show-toplevel']);
+  if (top.exitCode !== 0 || !top.stdout.trim()) throw Error('source_not_git_repo');
+  try {
+    if (!samePath(top.stdout.trim(), repoRoot)) throw Error('source_not_git_repo');
+  } catch {
+    throw Error('source_not_git_repo');
+  }
+
+  const branchRes = await execGit(['--no-optional-locks', 'symbolic-ref', '--quiet', '--short', 'HEAD']);
+  const branch = branchRes.exitCode === 0 ? branchRes.stdout.trim() : '';
+  if (!branch) throw Error('git_detached_head');
+
+  const upstreamRes = await execGit(['--no-optional-locks', 'rev-parse', '--abbrev-ref', '--symbolic-full-name', '@{u}']);
+  if (upstreamRes.exitCode !== 0 || !upstreamRes.stdout.trim()) throw Error('git_no_upstream');
+
+  const remoteRes = await execGit(['--no-optional-locks', 'config', '--get', `branch.${branch}.remote`]);
+  const remote = remoteRes.exitCode === 0 ? remoteRes.stdout.trim() : '';
+  if (!remote) throw Error('git_no_upstream');
+
+  const statusRes = await execGit(['--no-optional-locks', 'status', '--porcelain', '--untracked-files=no']);
+  if (statusRes.exitCode !== 0) throw Error('source_not_git_repo');
+  if (statusRes.stdout.trim()) throw Error('git_dirty_worktree');
+
+  const previousVersion = await versionOf(repoRoot);
+  const headBefore = await execGit(['--no-optional-locks', 'rev-parse', 'HEAD']);
+  if (headBefore.exitCode !== 0 || !headBefore.stdout.trim()) throw Error('source_not_git_repo');
+  const previousFull = headBefore.stdout.trim();
+  const previousCommit = previousFull.slice(0, 7);
+
+  if (remote !== '.') {
+    const fetchRes = await execGit(['fetch', '--no-tags', '--', remote], 60_000);
+    if (fetchRes.exitCode !== 0) throw Error('git_fetch_failed');
+  }
+
+  const upstreamShaRes = await execGit(['--no-optional-locks', 'rev-parse', '@{u}']);
+  if (upstreamShaRes.exitCode !== 0 || !upstreamShaRes.stdout.trim()) throw Error('git_no_upstream');
+  const upstreamFull = upstreamShaRes.stdout.trim();
+  if (upstreamFull === previousFull) {
+    return {
+      mode: 'git',
+      updated: false,
+      previousVersion,
+      currentVersion: previousVersion,
+      previousCommit,
+      currentCommit: previousCommit,
+      pluginSynced: false
+    };
+  }
+
+  const ancestorRes = await execGit(['--no-optional-locks', 'merge-base', '--is-ancestor', 'HEAD', '@{u}']);
+  if (ancestorRes.exitCode !== 0) throw Error('git_not_fast_forward');
+
+  await options.beforeMerge?.();
+
+  const mergeRes = await execGit(['merge', '--ff-only', '--no-stat', '@{u}'], 30_000);
+  if (mergeRes.exitCode !== 0) throw Error('git_merge_failed');
+
+  const headAfter = await execGit(['--no-optional-locks', 'rev-parse', 'HEAD']);
+  const currentFull = headAfter.exitCode === 0 && headAfter.stdout.trim() ? headAfter.stdout.trim() : upstreamFull;
+  const currentCommit = currentFull.slice(0, 7);
+  const currentVersion = await versionOf(repoRoot);
+  const pluginSynced = await syncInstalledPlugin(repoRoot, bridgeEntry(repoRoot), currentVersion, options.home ?? os.homedir())
+    .catch(() => false);
+  return {
+    mode: 'git',
+    updated: true,
+    previousVersion,
+    currentVersion,
+    previousCommit,
+    currentCommit,
+    pluginSynced
+  };
 }
