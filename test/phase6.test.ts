@@ -1870,7 +1870,7 @@ test('dashboard one-click update fast-forwards Git source checkout, syncs AGY pl
   const state = path.join(base, 'state');
   const git = (cwd: string, args: string[]) => execFileSync('git', [
     '-c', 'init.defaultBranch=main', '-c', 'user.name=AgyDex Test', '-c', 'user.email=test@example.invalid',
-    '-c', 'commit.gpgsign=false', ...args
+    '-c', 'commit.gpgsign=false', '-c', 'core.autocrlf=false', ...args
   ], {cwd, encoding: 'utf8', stdio: 'pipe', windowsHide: true});
 
   await fs.mkdir(bare, {recursive: true});
@@ -1886,6 +1886,7 @@ test('dashboard one-click update fast-forwards Git source checkout, syncs AGY pl
   git(seed, ['push', '-u', 'origin', 'HEAD:main']);
 
   git(base, ['clone', '-b', 'main', bare, checkout]);
+  git(checkout, ['config', 'core.autocrlf', 'false']);
   // Ignored config.local.json in source directory must never trigger git_dirty_worktree.
   await fs.writeFile(path.join(checkout, 'config.local.json'), '{"adapter":"auto"}\n');
 
@@ -1935,7 +1936,7 @@ test('dashboard one-click update fast-forwards Git source checkout, syncs AGY pl
   const dirtyRes = await fetch(dash.origin + '/api/version/update', {method: 'POST', headers: writeHeaders, body: '{}'});
   assert.equal(dirtyRes.status, 400);
   assert.deepEqual(await dirtyRes.json(), {error: 'git_dirty_worktree'});
-  await fs.writeFile(path.join(checkout, 'antigravity-mcp.ts'), '// entry v0.2.3\n');
+  git(checkout, ['checkout', '--', 'antigravity-mcp.ts']);
 
   // Performs fast-forward update and syncs AGY plugin manifest & sub-codex.md.
   const okRes = await fetch(dash.origin + '/api/version/update', {method: 'POST', headers: writeHeaders, body: '{}'});
@@ -1949,7 +1950,7 @@ test('dashboard one-click update fast-forwards Git source checkout, syncs AGY pl
   assert.equal(updated.restartRequired, true);
   assert.equal(JSON.parse(await fs.readFile(path.join(checkout, 'package.json'), 'utf8')).version, '0.2.4');
   assert.equal(JSON.parse(await fs.readFile(path.join(pluginDir, 'plugin.json'), 'utf8')).version, '0.2.4');
-  assert.equal(await fs.readFile(path.join(pluginDir, 'agents', 'sub-codex.md'), 'utf8'), 'sub-codex v0.2.4\n');
+  assert.equal((await fs.readFile(path.join(pluginDir, 'agents', 'sub-codex.md'), 'utf8')).replaceAll('\r\n', '\n'), 'sub-codex v0.2.4\n');
 
   const afterVersion = await (await fetch(dash.origin + '/api/version', {headers: {'X-Bridge-Token': dash.token}})).json();
   assert.equal(afterVersion.current, '0.2.4');
@@ -1998,10 +1999,12 @@ test('dashboard one-click update fast-forwards Git source checkout, syncs AGY pl
   assert.equal(noGit.status, 400);
   assert.deepEqual(await noGit.json(), {error: 'git_not_found'});
 
+  const started = Promise.withResolvers<void>();
   const gate = Promise.withResolvers<void>();
   const slowDash = await startDashboard({
     repoRoot: checkout, home, state, gitExe: 'mock-git',
     gitInvoke: async () => {
+      started.resolve();
       await gate.promise;
       return {stdout: '', stderr: '', exitCode: 1, reason: ''};
     }
@@ -2009,7 +2012,7 @@ test('dashboard one-click update fast-forwards Git source checkout, syncs AGY pl
   t.after(() => { gate.resolve(); return slowDash.close(); });
   const slowHeaders = {'X-Bridge-Token': slowDash.token, Origin: slowDash.origin, 'Content-Type': 'application/json'};
   const firstUpdate = fetch(slowDash.origin + '/api/version/update', {method: 'POST', headers: slowHeaders, body: '{}'});
-  await delay(30);
+  await started.promise;
   const secondUpdate = await fetch(slowDash.origin + '/api/version/update', {method: 'POST', headers: slowHeaders, body: '{}'});
   assert.equal(secondUpdate.status, 409);
   assert.deepEqual(await secondUpdate.json(), {error: 'update_in_progress'});
