@@ -136,6 +136,10 @@ export async function decide(root, tool, listings, mode = 'ro') {
 }
 
 if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {
+  // Return an explicit denial before the CLI's eight-second fail-open timeout.
+  const watchdog = setTimeout(() => {
+    process.stdout.end('{"decision":"deny"}\n', () => process.exit(0));
+  }, 5500);
   let response = {decision: 'deny', reason: 'Bridge could not verify this project action.'};
   const listings = Buffer.from(process.argv[3] ?? '', 'base64url').toString('utf8');
   const mode = ['ro', 'edit', 'verify'].includes(process.argv[4]) ? process.argv[4] : 'ro';
@@ -158,5 +162,6 @@ if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) 
       await writeFile(path.join(listings, 'guard-denied'), '1', {flag: 'wx', mode: 0o600}).catch(() => {});
     }
   } catch { /* Never drop the deny response if the listing directory vanished. */ }
-  console.log(JSON.stringify(response));
+  clearTimeout(watchdog);
+  if (!process.stdout.writableEnded) process.stdout.end(JSON.stringify(response) + '\n');
 }

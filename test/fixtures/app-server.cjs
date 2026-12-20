@@ -12,6 +12,8 @@ readline.createInterface({input:process.stdin}).on('line',line => {
   const reply = result => emit({id,result});
   if (method === 'initialize') return reply({userAgent:'offline fixture'});
   if (method === 'initialized') { initialized = true; return; }
+  if (method === 'model/list' && initialized && !threadId && params.includeHidden === false)
+    return reply(params.cursor === 'next' ? {data:[{model:'two'}]} : {data:[{model:'one'}],nextCursor:'next'});
   if (method === 'account/read') return reply({account:{type:'chatgpt'}});
   if (method === 'windowsSandbox/readiness' && initialized) return reply({status:sandboxStatus});
   if (method === 'windowsSandbox/setupStart') {

@@ -483,6 +483,8 @@
     }
     .detail-heading, .direction-badges { flex: none; }
     .direction-badges { gap: 5px; }
+    #tx-direction:not([hidden]) { display: flex; align-items: center; gap: 6px; min-width: 0; }
+    #tx-direction .hint { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 32vw; }
     .detail-location { flex: 1 1 auto; justify-content: flex-end; min-width: 0; }
     #tx-title { margin: 0; font-size: 15px; white-space: nowrap; }
     #tx-project, .detail-session-id { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -631,7 +633,10 @@
       .split-controls .row { flex-wrap: wrap; }
       .split-controls input, .split-controls select { flex: 1 1 100%; }
       .detail-head { padding-inline: 10px; }
-      .detail-heading { overflow: hidden; }
+      .detail-heading { overflow: hidden; flex-wrap: wrap; }
+      #tx-direction:not([hidden]) { display: contents; }
+      #tx-direction .hint { order: 1; flex-basis: 100%; max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
+      #tx-title { overflow: hidden; text-overflow: ellipsis; }
       #tx-subtitle { max-width: min(100%, 21ch); }
       .messages-scroll { padding-block: 16px; }
     }
@@ -653,8 +658,8 @@
       .session-item { padding-inline: 5px; }
       .detail-context, .detail-heading, .detail-location { gap: 4px; }
       .detail-heading { flex: 0 1 auto; }
+      #tx-title { flex: 1 1 0; min-width: 0; }
       .detail-location { max-width: 30%; }
-      #tx-title { overflow: hidden; text-overflow: ellipsis; }
       .direction-badges { gap: 3px; }
       .direction-badges .brand-badge { padding-inline: 4px; gap: 3px; }
       #tx-subtitle { padding-inline: 4px; }
@@ -845,8 +850,8 @@
                   <div id="err-deffort" class="error-msg">请填写小写字母（如 low、medium、high）或留空。</div>
                 </div>
                 <div class="field">
-                  <label for="cfg-agy-model">Antigravity 默认模型（可选）</label>
-                  <!-- <span class="hint" id="hint-amodel">模型 ID 已包含推理强度，如 <code>gemini-4-neon-high</code>。留空沿用 CLI 默认。</span> -->
+                  <label for="cfg-agy-model">Antigravity 模型与强度（可选）</label>
+                  <span class="hint" id="hint-amodel">按 agy models 原始选项选择，包含强度的 ID 将完整传递。</span>
                   <select id="cfg-agy-model" name="agyModel" aria-describedby="hint-amodel" data-error="err-amodel">
                     <option value="">自动（跟随 CLI 默认）</option>
                   </select>
@@ -870,10 +875,11 @@
                 <div class="field full">
                   <label class="checkbox-row"><input id="cfg-allow-host-transcript-scan" name="allowHostTranscriptScan" type="checkbox">允许扫描宿主会话记录</label>
                 </div>
+                <span class="hint full" id="model-status" role="status"></span>
                 <div class="field full form-actions">
                   <button type="submit" class="btn primary">保存配置</button>
                   <button type="button" class="btn" id="btn-reload-config">恢复已保存值</button>
-                  <button type="button" class="btn" id="btn-apply-recommended">填入推荐模型</button>
+                  <button type="button" class="btn" id="btn-auto-models">恢复自动选择</button>
                   <button type="button" class="btn" id="btn-refresh-models">刷新模型列表</button>
                 </div>
               </div>
@@ -1551,6 +1557,16 @@
         agyModel: document.getElementById('cfg-agy-model')
       };
       let modelCatalogs = {};
+      let catalogsLoaded = false;
+      let catalogsLoading = false;
+      let legacyAgyEffort = null;
+      function rememberAgyEffort(value) {
+        legacyAgyEffort = value || null;
+        document.getElementById('hint-amodel').textContent = legacyAgyEffort
+          ? '旧配置另指定强度 ' + legacyAgyEffort + '，重新选择模型或恢复自动将清除该覆盖。'
+          : '模型与强度按 agy models 的完整选项传递。';
+      }
+      modelFields.agyModel.addEventListener('change', () => rememberAgyEffort(null));
       let configLoading = false;
 
       function rememberAppServerFields(cfg) {
@@ -1560,40 +1576,36 @@
         }
       }
 
-      function fillConfigSelect(field, options, selected = '', recommended = '', emptyLabel = '自动（跟随 CLI 默认）') {
-        const choices = new Map(options.map(({id, label}) => {
-          const base = label && label !== id ? `${label} (${id})` : id;
-          return [id, recommended && id === recommended ? `${base}（推荐）` : base];
-        }));
-        if (selected && !choices.has(selected)) choices.set(selected, selected);
-        field.replaceChildren(el('option', {value: '', text: emptyLabel}),
+      function fillConfigSelect(field, options, selected) {
+        const choices = new Map(options.map(({id, label}) => [id, label && label !== id ? label + ' (' + id + ')' : id]));
+        if (selected && !choices.has(selected)) choices.set(selected, catalogsLoaded ? selected + '（未在当前列表中找到）' : selected);
+        field.replaceChildren(el('option', {value: '', text: '自动（跟随 CLI 默认）'}),
           ...Array.from(choices, ([value, text]) => el('option', {value, text})));
-        field.value = selected;
+        field.value = selected || '';
       }
 
-      function codexEfforts(modelId = modelFields.defaultModel.value) {
+      function fillCodexEfforts(selected) {
         const catalog = modelCatalogs.codex;
-        const model = catalog?.models?.find(item => item.id === modelId);
-        return model?.efforts?.length ? model.efforts : catalog?.efforts ?? [];
+        const efforts = catalog?.models.find(item => item.id === modelFields.defaultModel.value)?.efforts ?? catalog?.efforts ?? [];
+        fillConfigSelect(modelFields.defaultEffort, efforts.map(id => ({id})), selected);
       }
 
-      function fillEffortSelect(field, efforts, selected, recommended = '', emptyLabel = '自动（跟随 CLI 默认）') {
-        fillConfigSelect(field, efforts.map(id => ({id})), selected, recommended, emptyLabel);
+      function renderModelOptions(values) {
+        const {defaultModel, agyModel} = modelFields;
+        fillConfigSelect(defaultModel, modelCatalogs.codex?.models ?? [], values.defaultModel);
+        fillConfigSelect(agyModel, modelCatalogs.agy?.models ?? [], values.agyModel);
+        fillCodexEfforts(values.defaultEffort);
+        renderCatalogStatus();
       }
 
-      function renderModelOptions(values, recommendDefaults = false) {
-        const codex = modelCatalogs.codex;
-        const agy = modelCatalogs.agy;
-        fillConfigSelect(modelFields.defaultModel, codex?.models ?? [], values.defaultModel || (recommendDefaults ? codex?.recommendedModel : ''), codex?.recommendedModel);
-        fillConfigSelect(modelFields.agyModel, agy?.models ?? [], values.agyModel || (recommendDefaults ? agy?.recommendedModel : ''), agy?.recommendedModel);
-        fillEffortSelect(modelFields.defaultEffort, codexEfforts(), values.defaultEffort || (recommendDefaults ? codex?.recommendedEffort : ''), codex?.recommendedEffort);
-      }
-
-      async function ensureModelCatalogs() {
-        if (modelCatalogs.codex && modelCatalogs.agy) return modelCatalogs;
-        const catalogs = await api('/api/models').catch(() => null);
-        if (catalogs) modelCatalogs = catalogs;
-        return modelCatalogs;
+      function renderCatalogStatus() {
+        if (!catalogsLoaded) {
+          if (catalogsLoading) document.getElementById('model-status').textContent = '正在加载模型列表…';
+          return;
+        }
+        const unavailable = ['codex', 'agy'].filter(key => !modelCatalogs[key]?.models.length || modelCatalogs[key].stale);
+        document.getElementById('model-status').textContent = unavailable.length
+          ? unavailable.join(' / ') + ' 未取得最新列表，保留已有选项。可手动刷新或使用自动选择。' : '';
       }
 
       async function loadConfig() {
@@ -1603,9 +1615,9 @@
       async function loadGlobalConfig(restored = false) {
         if (configLoading) return;
         configLoading = configSubmit.disabled = refreshModelsButton.disabled = true;
+        if (!catalogsLoaded) catalogsLoading = true;
         try {
-          const [cfg, catalogs] = await Promise.all([api('/api/config'), api('/api/models').catch(() => null)]);
-          if (catalogs) modelCatalogs = catalogs;
+          const cfg = await api('/api/config');
           rememberAppServerFields(cfg);
           document.getElementById('cfg-adapter').value = cfg.adapter || 'auto';
           document.getElementById('cfg-app-home').value = cfg.appServerHome || '';
@@ -1615,34 +1627,54 @@
           document.getElementById('cfg-auto-open-dashboard').value = cfg.autoOpenDashboard ?? 'link';
           document.getElementById('cfg-codex-auth-mode').value = cfg.codexAuthMode ?? 'chatgpt';
           document.getElementById('cfg-allow-host-transcript-scan').checked = cfg.allowHostTranscriptScan ?? false;
-          renderModelOptions(cfg, false);
+          rememberAgyEffort(cfg.agyEffort);
+          renderModelOptions(cfg);
           document.getElementById('cfg-project-instructions').value = cfg.projectInstructions ?? 'paths';
-          if (!catalogs) toast('读取模型列表失败，可刷新重试。');
-          else if (restored) toast('已恢复为已保存配置');
+          if (restored) toast('已恢复为已保存配置');
         } catch (err) { toast('读取配置失败：' + err.message); }
         finally { configLoading = configSubmit.disabled = refreshModelsButton.disabled = false; }
+        void refreshCatalogs(false);
       }
 
-      refreshModelsButton.addEventListener('click', async () => {
+      let catalogRequest = 0;
+      async function refreshCatalogs(force) {
+        const request = ++catalogRequest;
+        catalogsLoading = true;
         refreshModelsButton.disabled = true;
         try {
-          modelCatalogs = await api('/api/models?refresh=1');
-          renderModelOptions(Object.fromEntries(Object.entries(modelFields).map(([name, field]) => [name, field.value])));
-          toast('模型列表已刷新');
-        } catch (err) { toast('刷新模型列表失败：' + err.message); }
-        finally { refreshModelsButton.disabled = configLoading; }
-      });
-      document.getElementById('btn-apply-recommended').addEventListener('click', async () => {
-        await ensureModelCatalogs();
-        renderModelOptions({}, true);
-        toast('已填入推荐模型和 Codex 推理强度，请点击「保存配置」生效');
+          const catalogs = await api(force ? '/api/models?refresh=1' : '/api/models');
+          if (request !== catalogRequest) return;
+          const unchanged = catalogsLoaded && JSON.stringify(catalogs) === JSON.stringify(modelCatalogs);
+          catalogsLoaded = true;
+          catalogsLoading = false;
+          modelCatalogs = catalogs;
+          if (unchanged) renderCatalogStatus();
+          else {
+            renderModelOptions(Object.fromEntries(Object.entries(modelFields).map(([name, field]) => [name, field.value])));
+          }
+          if (force) toast(document.getElementById('model-status').textContent || '模型列表已刷新');
+        } catch (err) {
+          if (request !== catalogRequest) return;
+          catalogsLoading = false;
+          document.getElementById('model-status').textContent = '刷新模型列表失败，请重试。';
+          if (force) toast('刷新模型列表失败：' + err.message);
+        }
+        finally { if (request === catalogRequest) refreshModelsButton.disabled = configLoading; }
+      }
+      refreshModelsButton.addEventListener('click', () => refreshCatalogs(true));
+      setInterval(() => {
+        if (!document.hidden && !document.getElementById('view-config').hidden && !refreshModelsButton.disabled)
+          void refreshCatalogs(false);
+      }, 60_000);
+      document.getElementById('btn-auto-models').addEventListener('click', () => {
+        rememberAgyEffort(null);
+        renderModelOptions({});
+        toast('两端模型和推理强度已恢复自动，请点击「保存配置」生效');
       });
       modelFields.defaultModel.addEventListener('change', () => {
-        const efforts = codexEfforts();
-        const current = modelFields.defaultEffort.value;
-        const recommended = modelCatalogs.codex?.recommendedEffort;
-        const selected = !current || efforts.includes(current) ? current : efforts.includes(recommended) ? recommended : '';
-        fillEffortSelect(modelFields.defaultEffort, efforts, selected, recommended);
+        const {defaultModel, defaultEffort} = modelFields;
+        const levels = modelCatalogs.codex?.models.find(item => item.id === defaultModel.value)?.efforts;
+        fillCodexEfforts(levels && !levels.includes(defaultEffort.value) ? '' : defaultEffort.value);
       });
       document.getElementById('btn-reload-config').addEventListener('click', () => loadGlobalConfig(true));
       configForm.addEventListener('submit', async e => {
@@ -1668,12 +1700,13 @@
           defaultModel: modelFields.defaultModel.value.trim() || null,
           defaultEffort: modelFields.defaultEffort.value.trim() || null,
           agyModel: modelFields.agyModel.value.trim() || null,
-          agyEffort: null,
+          agyEffort: legacyAgyEffort,
           projectInstructions: document.getElementById('cfg-project-instructions').value
         };
         try {
           const saved = await api('/api/config', {method: 'PUT', body: JSON.stringify(payload)});
           rememberAppServerFields(saved);
+          void refreshCatalogs(false);
           toast('配置已保存到 config.local.json');
         } catch (err) { toast('保存失败：' + err.message); }
       });
@@ -1694,6 +1727,7 @@
             if (field.value.trim() === field.dataset.savedValue) field.value = saved[name];
             field.dataset.savedValue = saved[name];
           }
+          void refreshCatalogs(false);
           appServerStatus.textContent = '检查已通过并保存独立目录。已有会话按原绑定续聊。';
         } catch (err) {
           const messages = {
@@ -1928,7 +1962,7 @@
           if (meta.mode) left.append(badge(meta.mode));
         } else if (m.role === 'assistant') {
           left.append(brandBadge(responder.agent), el('strong', {text: '回复'}),
-            ...settingsTags(m.model || responder.model, m.effort || responder.effort));
+            ...settingsTags(m.model, m.effort));
         } else {
           left.append(el('strong', {text: meta.internalNudge ? 'CLI 内部续推' : '系统'}));
         }
@@ -2256,12 +2290,14 @@
           };
           const responder = {
             agent: detail.responder?.agent || provider,
-            model: detail.responder?.model || detail.model,
-            effort: detail.responder?.effort || detail.effort
+            model: detail.model,
+            effort: detail.effort
           };
           const running = detail.running || null;
           activeDetailRunning = !!running;
-          direction.replaceChildren(delegationBadges(requester.agent, responder.agent));
+          const recorded = '记录模型 ' + (detail.model || '未知') + ' · 强度 ' + (detail.effort || '未知');
+          direction.replaceChildren(delegationBadges(requester.agent, responder.agent),
+            el('span', {class: 'hint', text: recorded, title: recorded}));
           transcriptTitle.textContent = detail.truncatedMessages
             ? `仅显示最新 ${detail.messages.length} / ${detail.totalMessages} 条消息`
             : `${detail.totalMessages} 条消息`;

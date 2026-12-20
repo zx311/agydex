@@ -641,8 +641,12 @@ test('AGY transcript usage prefers explicit windows, estimates known model famil
     assert.deepEqual([usage?.contextPercent, usage?.inputPercent, usage?.cacheReadPercent, usage?.outputPercent], percentages);
   }
 
+  await fs.appendFile(file, ' '.repeat(8 * 1024 * 1024) + '\n');
+  const older = await readTranscript('agy', sessionId, {roots});
+  assert.equal(older?.truncatedFile, true);
+  assert.equal(older?.model, 'claude-sonnet-20250514');
   const next = {type: 'PLANNER_RESPONSE', model: 'agy-next', input_tokens: 0, cache_read_tokens: 5, output_tokens: 5, model_context_window: -1};
-  await fs.appendFile(file, ' '.repeat(8 * 1024 * 1024) + '\n' + JSON.stringify(next) + '\n');
+  await fs.appendFile(file, JSON.stringify(next) + '\n');
   const detail = await readTranscript('agy', sessionId, {roots});
   assert.equal(detail?.truncatedFile, true);
   assert.deepEqual(detail?.usage, {
@@ -716,29 +720,53 @@ test('model catalogs use offline fixtures, authenticate, cache, refresh, and fal
   assert.equal(first.status, 200);
   const catalogs = await first.json();
   assert.deepEqual(catalogs.codex, {
-    source: 'cache', recommendedModel: 'gpt-6.2-sol', recommendedEffort: 'high', efforts: ['low', 'high'],
-    models: [{id: 'shown-model', label: 'Shown model', efforts: ['low', 'high'], contextWindow: 250}, {id: 'gpt-6.2-sol', label: 'gpt-6.2-sol'}]
+    source: 'cache', efforts: ['low', 'high'],
+    models: [{id: 'shown-model', label: 'Shown model', efforts: ['low', 'high'], contextWindow: 250}]
   });
   assert.deepEqual(catalogs.agy, {
-    source: 'cli', recommendedModel: 'gemini-4-neon-high', recommendedEffort: 'high',
-    efforts: ['low', 'medium', 'high', 'xhigh', 'max'],
-    models: [{id: 'agy-example', label: 'Example AGY model'}, {id: 'gemini-4-neon-high', label: 'gemini-4-neon-high'}]
+    source: 'cli',
+    efforts: [],
+    models: [{id: 'agy-example', label: 'Example AGY model'}]
   });
-  await fs.unlink(appCache);
   assert.equal((await (await fetch(transcriptUrl, {headers})).json()).usage.contextWindow, 250);
   assert.deepEqual(await (await fetch(url, {headers})).json(), catalogs);
   assert.equal(calls, 1);
-  const refreshed = await (await fetch(url + '?refresh=1', {headers})).json();
+  await fs.unlink(appCache);
+  const refreshed = await (await fetch(url, {headers})).json();
   assert.deepEqual(refreshed.codex.models[0], {id: 'home-model', label: 'home-model'});
   assert.equal((await (await fetch(transcriptUrl, {headers})).json()).usage.contextWindow, undefined);
   await fs.unlink(homeCache);
   agyAvailable = false;
   const fallback = await (await fetch(url + '?refresh=1', {headers})).json();
-  assert.equal(fallback.codex.source, 'fallback');
-  assert.equal(fallback.agy.source, 'fallback');
-  assert.deepEqual(fallback.codex.models, [{id: 'gpt-6.2-sol', label: 'gpt-6.2-sol'}]);
-  assert.deepEqual(fallback.agy.models, [{id: 'gemini-4-neon-high', label: 'gemini-4-neon-high'}]);
+  assert.deepEqual(fallback.codex, {...refreshed.codex, stale: true});
+  assert.deepEqual(fallback.agy, {...refreshed.agy, stale: true});
   assert.equal(calls, 3);
+  const now = Date.now();
+  const clock = t.mock.method(Date, 'now', () => now + 61_000);
+  try {
+    agyAvailable = true;
+    const recovered = await (await fetch(url, {headers})).json();
+    assert.equal(calls, 4);
+    assert.deepEqual(recovered.agy, catalogs.agy);
+    assert.equal(recovered.codex.stale, true);
+  } finally { clock.mock.restore(); }
+});
+
+test('automatic catalogs never invent models and preserve combined AGY IDs', async () => {
+  const empty = await discoverModels({codexHomeDirs: [], runAgyModels: async () => ''});
+  assert.deepEqual(empty.codex.models, []);
+  assert.deepEqual(empty.agy.models, []);
+  const result = await discoverModels({
+    codexHomeDirs: [],
+    listCodexModels: async () => [
+      {model: ' next ', displayName:' next ', supportedReasoningEfforts: [null, {reasoningEffort:'ultra'}, {reasoningEffort:'ultra'}]},
+      {model: 'private', hidden: true}
+    ],
+    runAgyModels: async () => 'family-high\tFamily High\nfamily-max\tFamily Max'
+  });
+  assert.deepEqual(result.codex.models, [{id:'next', label:'next', efforts:['ultra']}]);
+  assert.deepEqual(result.agy.models.map(m => m.id), ['family-high','family-max']);
+  assert.deepEqual(result.agy.efforts, []);
 });
 
 test('codex model discovery prefers the freshest cache by fetched_at or mtime', async t => {
@@ -949,13 +977,13 @@ test('local Web Dashboard enforces token/origin auth, saves config, manages bind
   const configPayload = dashboardHtml.match(/const payload = \{([^}]+)\};\s*try \{\s*const saved = await api\('\/api\/config'/)?.[1];
   assert.ok(configPayload);
   assert.doesNotMatch(configPayload, /^\s*(?:codex|agy):/m);
-  assert.match(configPayload, /^\s*agyEffort: null,/m);
+  assert.match(configPayload, /^\s*agyEffort: legacyAgyEffort,/m);
   assert.doesNotMatch(dashboardHtml, /cfg-agy-effort|modelFields\.agyEffort/);
-  assert.match(configForm, /id="hint-amodel"[^>]*>[^<]*<code>gemini-4-neon-high<\/code>/);
+  assert.match(configForm, /id="hint-amodel"[^>]*>[^<]*agy models/);
   assert.match(dashboardHtml, /id="btn-refresh-models"[^>]*>刷新模型列表/);
-  assert.match(dashboardHtml, /id="btn-apply-recommended"[^>]*>填入推荐模型/);
+  assert.match(dashboardHtml, /id="btn-auto-models"[^>]*>恢复自动选择/);
   assert.match(dashboardHtml, /text: '知道了'[\s\S]*?api\('\/api\/doctor\/ack-version-change', \{method: 'POST'\}\)/);
-  assert.match(dashboardHtml, /renderModelOptions\(cfg, false\)/);
+  assert.match(dashboardHtml, /renderModelOptions\(cfg\)/);
   assert.doesNotMatch(dashboardHtml, /id="override-dialog"/);
   assert.doesNotMatch(dashboardHtml, /id="tx-sides"/);
   assert.match(dashboardHtml, /@media \(max-width: 860px\)\s*\{[\s\S]*?\.split\s*\{[^}]*grid-template-columns:\s*clamp\(190px, 34vw, 260px\) minmax\(0, 1fr\)/);

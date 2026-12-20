@@ -27,7 +27,7 @@ test('Codex exec isolates project documents and host features', () => {
     assert.ok(settings.includes('agents.enabled=false'));
     assert.ok(settings.includes('skills.include_instructions=false'));
     assert.deepEqual(settings.filter(value => value.startsWith('project_doc_max_bytes=') || value.startsWith('features.')).sort(), [
-      'features.apps=false', 'features.hooks=false', 'features.multi_agent_v2=false', 'features.plugin_hooks=false',
+      'features.apps=false', 'features.hooks=false', 'features.multi_agent_v2=false',
       'features.plugins=false', 'features.skip_host_skill_discovery=true', 'project_doc_max_bytes=0'
     ]);
   }

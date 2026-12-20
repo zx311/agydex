@@ -133,12 +133,16 @@ export function failure(message: string) {
   return 'cli_error';
 }
 
-const probes = new Map<string, {mtime: number; until: number}>();
+export interface ExecFlags {
+  effort: boolean;
+  noReadMemories: boolean;
+}
+const probes = new Map<string, {mtime: number; until: number; flags: ExecFlags}>();
 export async function preflight(exe: string, cwd: string, deadline: number, signal?: AbortSignal, invoke = run, authMode: 'chatgpt' | 'any' = 'chatgpt') {
   const {mtimeMs} = await stat(exe);
   const cacheKey = exe + ':' + authMode;
   const cached = probes.get(cacheKey);
-  if (cached?.mtime === mtimeMs && cached.until > Date.now()) return;
+  if (cached?.mtime === mtimeMs && cached.until > Date.now()) return cached.flags;
   const probe = async (args: string[]) => {
     const result = await invoke(exe, args, '', cwd, childEnv('antigravity>codex'), Math.min(15000, deadline - Date.now()), signal);
     if (result.reason) throw Error(result.reason);
@@ -152,5 +156,9 @@ export async function preflight(exe: string, cwd: string, deadline: number, sign
   const required = ['--sandbox','--ignore-user-config','--ignore-rules','--json','--output-schema','--ephemeral'];
   if (help.exitCode !== 0 || required.some(flag => !(help.stdout + help.stderr).includes(flag)))
     throw Error('unsupported_cli');
-  probes.set(cacheKey, {mtime: mtimeMs, until: Date.now() + 60000});
+  const text = help.stdout + '\n' + help.stderr;
+  const flags = {effort: /(?:^|\s)--effort(?:\s|=|$)/.test(text),
+    noReadMemories: /(?:^|\s)--no-read-memories(?:\s|$)/.test(text)};
+  probes.set(cacheKey, {mtime: mtimeMs, until: Date.now() + 60000, flags});
+  return flags;
 }

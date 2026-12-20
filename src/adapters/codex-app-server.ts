@@ -111,6 +111,26 @@ export class AppServerAdapter implements CodexAdapter {
     client.release(this.idleMs);
   }
 
+  async listModels(deadline: number) {
+    await this.prepare(os.tmpdir(), deadline);
+    const client = this.client!;
+    try {
+      return await client.bounded(deadline, undefined, async () => {
+        const models = [];
+        let cursor: string | undefined;
+        for (let page = 0; page < 20; page++) {
+          const result = await client.request('model/list', {cursor, limit: 100, includeHidden: false});
+          if (!Array.isArray(result?.data)) throw Error('app_server_protocol_error');
+          models.push(...result.data);
+          if (!result.nextCursor) return models;
+          if (typeof result.nextCursor !== 'string' || cursor === result.nextCursor) break;
+          cursor = result.nextCursor;
+        }
+        throw Error('app_server_protocol_error');
+      });
+    } finally { client.release(this.idleMs); }
+  }
+
   async execute(request: ExecRequest, workspace: string, prompt: string, deadline: number, signal?: AbortSignal, onDispatch?: () => void, onSession?: (sessionId: string) => void) {
     const client = this.client;
     if (!client || client.dead) throw Error('app_server_disconnected');

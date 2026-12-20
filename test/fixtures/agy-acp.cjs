@@ -44,8 +44,22 @@ readline.createInterface({input: process.stdin}).on('line', line => {
     return reply({sessionId});
   }
   if (method === 'session/set_config_option') {
+    if (params.value === 'unsupported') return emit({jsonrpc:'2.0', id, error:{code:-32601, message:'method not found'}});
+    if (params.value === 'malformed') return reply({configOptions:{}});
+    if (params.value === 'split-max') return reply({configOptions:[
+      {id:'model', currentValue:'split'}, {id:'thought_level', currentValue:'max'}
+    ]});
+    if (params.value === 'managed-model') return reply({configOptions:[
+      {id:'model', currentValue:'managed-model'}, {id:'thought_level', options:[]}
+    ]});
+    if (params.value === 'removed') return emit({jsonrpc:'2.0', id, error:{code:-32602, message:'invalid model'}});
+    if (params.value === 'mismatch') return reply({configOptions:[{id:params.configId, currentValue:'other'}]});
     if (params.configId === 'mode') mode = params.value;
-    if (params.configId === 'model') model = params.value;
+    if (params.configId === 'model') {
+      model = params.value;
+      if (model === 'family-max') effort = 'max';
+    }
+    if (params.configId === 'thought_level' && params.value === 'medium') return reply({configOptions:[{id:'mode', currentValue:mode}]});
     if (params.configId === 'thought_level') effort = params.value;
     return reply({});
   }
@@ -83,7 +97,10 @@ readline.createInterface({input: process.stdin}).on('line', line => {
         : path.join(cwd, 'edited.txt');
       const pid = ++reqSerial;
       pendingPerm.set(pid, res => {
-        const approved = res?.outcome?.optionId === 'allow_once';
+        if (/OTHER_SESSION|ONLY_ALWAYS/.test(text)) {
+          require('node:assert/strict').deepEqual(res, {outcome:{outcome:'cancelled'}});
+        }
+        const approved = res?.outcome?.optionId === 'allow_once' || res?.outcome?.optionId === 'permanent';
         finishPrompt(`mode=${mode};model=${model};effort=${effort};approved=${approved}`);
       });
       emit({
@@ -91,9 +108,9 @@ readline.createInterface({input: process.stdin}).on('line', line => {
         id: pid,
         method: 'session/request_permission',
         params: {
-          sessionId,
+          sessionId: text.includes('OTHER_SESSION') ? randomUUID() : sessionId,
           toolCall: {title: 'write_file', rawInput: {Path: target}},
-          options: [
+          options: text.includes('ONLY_ALWAYS') ? [{kind:'allow_always', optionId:'permanent'}] : [
             {optionId: 'allow_once', kind: 'allow_once'},
             {optionId: 'reject_once', kind: 'reject_once'}
           ]

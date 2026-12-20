@@ -70,6 +70,8 @@ The first time you delegate a task, AgyDex returns a local dashboard link. You c
 | **Environment & Version** | Check your AgyDex version, look for updates and apply one-click updates (for both Release ZIP and Git source installs), inspect dependencies, and clear stale locks. |
 | **Logs** | View run timestamps and statuses (metadata only—**prompts and replies are never saved**). |
 
+**Model selection**: Both clients use their own defaults unless you select an override. Choose Codex models and reasoning effort separately. For Antigravity, select the complete entry from `agy models` and use the effort level built into that option when present. Opening the Settings view checks the model catalogs and retries automatically if loading fails; refreshing keeps your selection. Restore automatic selection and save to clear global overrides. Existing session overrides still take priority.
+
 ## 🔒 Privacy & Security
 
 - **Local bridge, loopback only**: The bridge runs locally and the dashboard listens only on `127.0.0.1` (delegated tasks and relevant files are still sent by each official client to its model service).
@@ -117,6 +119,8 @@ node --experimental-strip-types $agydex dashboard
 (If you installed from source, run `node dashboard.mjs` inside the repository folder.)
 
 **2. Codex hits sandbox or permission errors when editing files on Windows.**
+
+The offline sandbox can restrict loopback access. Run checks that require local services on the host.
 
 This usually happens when the project folder is not owned by your current Windows user. Run PowerShell as Administrator to restore ownership and reset inherited permissions:
 

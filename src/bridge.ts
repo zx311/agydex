@@ -4,6 +4,7 @@ import {randomUUID} from 'node:crypto';
 import * as fs from 'node:fs/promises';
 import {modes} from './adapters/types.ts';
 import type {BridgeRequest, Scope, CodexAdapter, BridgeAdapter, Provider} from './adapters/types.ts';
+import {combinedAgyEffort, UnsupportedAcpConfig} from './adapters/agy-acp.ts';
 import {createAgyAdapter} from './adapters/agy.ts';
 import {createExecAdapter} from './adapters/codex-exec.ts';
 import {selectAdapter, selectAgyAdapter} from './adapters/select.ts';
@@ -130,8 +131,20 @@ interface Runtime {
   scratch?: string;
   config?: Awaited<ReturnType<typeof loadConfig>>;
   adapter?: BridgeAdapter;
+  agyAdapters?: {acp: BridgeAdapter; print: BridgeAdapter};
   adapters?: {app:CodexAdapter; exec:CodexAdapter};
 }
+function resolveOverrides(provider: Provider, record: Binding, request: {model?: string | null; effort?: string | null}, defaultModel?: string | null) {
+  const modelOverride = request.model === undefined ? record.modelOverride : request.model ?? undefined;
+  const combined = provider === 'agy' && combinedAgyEffort(modelOverride ?? defaultModel ?? undefined);
+  if (combined && request.effort && request.effort !== combined) throw Error('agy_effort_conflict');
+  // Discard redundant effort saved by older versions, including on a switch to a bare model.
+  const oldCombined = provider === 'agy' && combinedAgyEffort(record.modelOverride);
+  const previous = oldCombined ? undefined : record.effortOverride;
+  const effortOverride = request.effort === undefined ? previous : request.effort ?? undefined;
+  return {modelOverride, effortOverride: combined ? undefined : effortOverride};
+}
+
 export async function session(r, runtime: Runtime = {}, provider: Provider = 'codex') {
   try {
     if (process.env.AGENT_BRIDGE_CHAIN) throw Error('recursive_call');
@@ -162,9 +175,9 @@ export async function session(r, runtime: Runtime = {}, provider: Provider = 'co
         for (const [key] of entries) delete records[key];
       } else {
         if (!entries.length && scope !== 'all') entries.push([bindingKey(scope,targetConversation!,root,provider),newBinding(targetConversation!,root,scope,provider)]);
+        const defaultModel = provider === 'agy' ? (runtime.config ?? await loadConfig()).agyModel : undefined;
         for (const [key, record] of entries) {
-          if (r.model !== undefined) record.modelOverride = r.model ?? undefined;
-          if (r.effort !== undefined) record.effortOverride = r.effort ?? undefined;
+          Object.assign(record, resolveOverrides(provider, record, r, defaultModel));
           record.updatedAt = new Date().toISOString();
           records[key] = record;
         }
@@ -231,6 +244,9 @@ export async function delegate(r: BridgeRequest, signal?: AbortSignal, runtime: 
         );
       if (record.sessionId && !uuid.test(record.sessionId)) throw Error('invalid_session');
       if (record.sessionId && hasSessionOwnerConflict(records, record.sessionId)) throw Error('session_mismatch');
+      const overrides = resolveOverrides(provider, record, r, defaultModel);
+      model = overrides.modelOverride ?? defaultModel;
+      effort = reverse && combinedAgyEffort(model) ? undefined : overrides.effortOverride ?? defaultEffort;
       const scratch = scope === 'rw-scratch';
       // An omitted path list on resume refers to the original scratch inputs, which may have since moved.
       const files = scratch && prior?.workspace && r.paths === undefined ? prior.paths ?? [] :
@@ -241,13 +257,13 @@ export async function delegate(r: BridgeRequest, signal?: AbortSignal, runtime: 
       const defaultHome = path.join(os.homedir(),'.codex');
       const resumeHome = !reverse && record.sessionId ? record.sessionHome || defaultHome : undefined;
       const fixed = runtime.adapter;
-      const exe = fixed || (!reverse && runtime.adapters) ? undefined : (reverse ? await findAgy(config) : await findCodex(config));
+      const exe = fixed || (reverse ? runtime.agyAdapters : runtime.adapters) ? undefined : (reverse ? await findAgy(config) : await findCodex(config));
       const probeDir = scratch ? state : root || state;
       let selected = fixed ? {adapter:fixed,fallbackReason:undefined} :
         reverse
-          ? await selectAgyAdapter(config, exe!, state, probeDir, deadline, signal)
+          ? await selectAgyAdapter(config, exe!, state, probeDir, deadline, signal, runtime.agyAdapters, r)
           : await selectAdapter(config,exe!,scope !== 'ro',probeDir,deadline,signal,requiresApp,runtime.adapters,resumeHome);
-      if (fixed) await fixed.prepare?.(probeDir,deadline,signal);
+      if (fixed) await fixed.prepare?.(probeDir,deadline,signal,r);
       if (requiresApp && selected.adapter.name !== 'app-server') throw Error('app_server_required');
       if (signal?.aborted || Date.now() >= deadline) throw Error(signal?.aborted ? 'cancelled' : 'timed_out');
       let workspace = root;
@@ -261,8 +277,6 @@ export async function delegate(r: BridgeRequest, signal?: AbortSignal, runtime: 
         workspace = path.join(state, 'empty-workspace');
         await fs.mkdir(workspace, {recursive:true});
       }
-      model = r.model ?? record.modelOverride ?? defaultModel;
-      effort = r.effort ?? record.effortOverride ?? defaultEffort;
       const focus = files.length ? files : Object.keys(record.lastFingerprints ?? {});
       const before = scratch ? undefined : await gitState(root, deadline, signal, focus);
       const sharedInstructions = isNewSession && config.sharedInstructionsEnabled !== false ?
@@ -329,11 +343,18 @@ export async function delegate(r: BridgeRequest, signal?: AbortSignal, runtime: 
       try {
         try {answer = await execute();}
         catch (error) {
-          if (dispatched || requiresApp || (resumeHome && path.relative(resumeHome,defaultHome)) ||
-              (!exe && !runtime.adapters) || (config.adapter ?? 'auto') !== 'auto' ||
-              selected.adapter.name !== 'app-server' || !/^app_server_/.test(error.message) ||
-              signal?.aborted || Date.now() >= deadline) throw error;
-          selected = {adapter:runtime.adapters?.exec ?? createExecAdapter(exe!, undefined, config.codexAuthMode ?? 'chatgpt'),fallbackReason:error.message};
+          if (dispatched || signal?.aborted || Date.now() >= deadline) throw error;
+          if (reverse) {
+            // Only a missing RPC on a new session is safe to retry through guarded print.
+            if (!(error instanceof UnsupportedAcpConfig) || (!exe && !runtime.agyAdapters) || !isNewSession ||
+                selected.adapter.name !== 'agy-acp' || (config.agyAdapter ?? 'auto') !== 'auto') throw error;
+            selected = {adapter:runtime.agyAdapters?.print ?? createAgyAdapter(exe!, state), fallbackReason:error.message};
+          } else {
+            if (requiresApp || (resumeHome && path.relative(resumeHome,defaultHome)) ||
+                (!exe && !runtime.adapters) || (config.adapter ?? 'auto') !== 'auto' ||
+                selected.adapter.name !== 'app-server' || !/^app_server_/.test(error.message)) throw error;
+            selected = {adapter:runtime.adapters?.exec ?? createExecAdapter(exe!, undefined, config.codexAuthMode ?? 'chatgpt'),fallbackReason:error.message};
+          }
           adapterName = selected.adapter.name;
           fallbackReason = selected.fallbackReason;
           executionStarted = executionMs = undefined;
@@ -376,7 +397,7 @@ export async function delegate(r: BridgeRequest, signal?: AbortSignal, runtime: 
           const latest = await readBindings(state);
           if (answer.sessionId && hasSessionOwnerConflict(latest, answer.sessionId)) throw Error('session_mismatch');
           latest[key] = {...record, turns, execUsageTotal:execTotal, sessionId:answer.sessionId, sessionHome:reverse ? undefined : sessionHome(), updatedAt:new Date().toISOString(),
-            modelOverride:r.model ?? record.modelOverride, effortOverride:r.effort ?? record.effortOverride,
+            ...overrides,
             lastFingerprints:git?.fingerprints, lastGitHead:git?.head, lastDirtyFiles:git?.files, ...(scratch ? {workspace,paths:files} : {})};
           await writeBindings(state, latest);
         });

@@ -5,14 +5,31 @@ import {spawn, type ChildProcessWithoutNullStreams} from 'node:child_process';
 import {StringDecoder} from 'node:string_decoder';
 import {childEnv, failure, run, terminateTree} from '../runner.ts';
 import {decide} from './agy-guard.mjs';
-import type {BridgeAdapter, ExecRequest} from './types.ts';
+import {agyModeFor} from './agy.ts';
+import type {BridgeAdapter, BridgeRequest, ExecRequest} from './types.ts';
 
 const bridgeVersion = JSON.parse(readFileSync(new URL('../../package.json', import.meta.url), 'utf8')).version;
+const cancelledPermission = {outcome: {outcome: 'cancelled'}};
 const byteLimit = 8 * 1024 * 1024;
 const uuid = /^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i;
 
-function agyGuardMode(mode: ExecRequest['mode']): 'ro' | 'edit' | 'verify' {
-  return mode === 'verify' ? 'verify' : mode === 'implement' ? 'edit' : 'ro';
+export class UnsupportedAcpConfig extends Error {
+  constructor() { super('agy_acp_config_unsupported'); }
+}
+
+export function combinedAgyEffort(model?: string) {
+  return model?.match(/-(none|minimal|low|medium|high|xhigh|max)$/)?.[1];
+}
+
+function acpSettings(request: BridgeRequest | undefined) {
+  const mode = agyModeFor(request?.mode ?? 'ask');
+  const ask: string[] = [];
+  const deny = ['mcp(*)','read_url(*)','execute_url(*)'];
+  (request?.projectDir ? ask : deny).push('read_file(*)');
+  (request?.projectDir && mode !== 'ro' ? ask : deny).push('write_file(*)');
+  (request?.projectDir && mode === 'verify' ? ask : deny).push('command(*)');
+  return JSON.stringify({useG1Credits:false, allowNonWorkspaceAccess:false, toolPermission:'request-review',
+    permissions:{allow:[], ask, deny}});
 }
 
 function acpSessionMode(mode: ExecRequest['mode']): 'plan' | 'accept-edits' | 'default' {
@@ -44,14 +61,11 @@ function parseAcpOutcome(raw: string) {
 
 function selectPermissionOption(options: any[], allow: boolean): string | undefined {
   if (!Array.isArray(options)) return undefined;
-  const preferred = allow
-    ? ['allow_once', 'allow', 'allow_always']
-    : ['reject_once', 'reject', 'deny', 'reject_always'];
-  for (const kind of preferred) {
-    const hit = options.find(opt => opt?.kind === kind || opt?.optionId === kind);
-    if (hit?.optionId) return hit.optionId;
-  }
-  return allow ? undefined : options[options.length - 1]?.optionId;
+  // IDs are opaque. Never select a persistent grant or guess by position.
+  const kind = allow ? 'allow_once' : 'reject_once';
+  const hit = options.find(opt => opt?.kind === kind && typeof opt.optionId === 'string' && opt.optionId);
+  if (hit && options.filter(opt => opt?.optionId === hit.optionId).length === 1) return hit.optionId;
+  return undefined;
 }
 
 function normalizeAcpToolCall(params: any) {
@@ -116,7 +130,7 @@ export class AcpTransport {
         if (message.method === 'session/request_permission' && this.onPermission) {
           void this.onPermission(message.params)
             .then(result => { if (!this.dead) this.send({jsonrpc: '2.0', id: message.id, result}); })
-            .catch(() => { if (!this.dead) this.send({jsonrpc: '2.0', id: message.id, result: {outcome: {outcome: 'cancelled'}}}); });
+            .catch(() => { if (!this.dead) this.send({jsonrpc: '2.0', id: message.id, result: cancelledPermission}); });
           return;
         }
         // Fail closed for all other server-initiated requests (fs/terminal/unknown).
@@ -129,7 +143,7 @@ export class AcpTransport {
     const item = this.pending.get(message.id);
     if (!item) return;
     this.pending.delete(message.id);
-    if (message.error) item.reject(Error(message.error.message || 'agy_acp_rpc_error'));
+    if (message.error) item.reject(Object.assign(Error(message.error.message || 'agy_acp_rpc_error'), {code: message.error.code}));
     else if (Object.hasOwn(message, 'result')) item.resolve(message.result);
     else item.reject(Error('agy_acp_protocol_error'));
   }
@@ -237,6 +251,7 @@ export class AgyAcpAdapter implements BridgeAdapter {
   private helper: typeof run;
   private connect: (exe: string, args: string[], cwd: string, env: NodeJS.ProcessEnv) => AcpTransport;
   private client?: AcpTransport;
+  private settings?: string;
   private probed = false;
   private supportsLoad = false;
 
@@ -251,18 +266,24 @@ export class AgyAcpAdapter implements BridgeAdapter {
     this.connect = options.connect ?? ((...args) => new AcpTransport(...args));
   }
 
-  async prepare(_cwd: string, deadline: number, signal?: AbortSignal) {
+  async prepare(_cwd: string, deadline: number, signal?: AbortSignal, request?: BridgeRequest) {
     const env = {...childEnv('codex>antigravity'), AGY_CLI_DISABLE_AUTO_UPDATE: 'true'};
+    const settings = acpSettings(request);
     if (!this.probed) {
-      const help = await this.helper(this.exe, ['acp', '--help'], '', path.dirname(this.exe), env, Math.min(8000, deadline - Date.now()), signal);
+      const root = await this.helper(this.exe, ['--help'], '', path.dirname(this.exe), env, Math.min(8000, deadline - Date.now()), signal);
+      if (root.reason) throw Error(root.reason);
+      if (root.exitCode || !/--settings\b/.test(root.stdout + '\n' + root.stderr)) throw Error('agy_acp_unavailable');
+      const help = await this.helper(this.exe, ['--settings', settings, 'acp', '--help'], '', path.dirname(this.exe), env, Math.min(8000, deadline - Date.now()), signal);
       if (help.reason) throw Error(help.reason);
       const text = help.stdout + '\n' + help.stderr;
-      if (help.exitCode || !text.includes('--stdio') || !text.includes('--sandbox')) throw Error('agy_acp_unavailable');
+      if (help.exitCode || !text.includes('--stdio') || !text.includes('--sandbox') || !text.includes('--include-default-customizations')) throw Error('agy_acp_unavailable');
       this.probed = true;
     }
+    if (this.settings !== settings) await this.client?.close();
     const fresh = !this.client || this.client.dead;
     if (fresh) {
-      const args = ['acp', '--stdio', '--sandbox', '--include-default-customizations=false'];
+      this.settings = settings;
+      const args = ['--settings', settings, 'acp', '--stdio', '--sandbox', '--include-default-customizations=false'];
       this.client = this.connect(this.exe, args, os.tmpdir(), env);
     }
     const client = this.client!;
@@ -284,7 +305,8 @@ export class AgyAcpAdapter implements BridgeAdapter {
     const client = this.client;
     if (!client || client.dead) throw Error('agy_acp_disconnected');
     const root = request.projectDir ? workspace : '';
-    const guardMode = agyGuardMode(request.mode);
+    if (this.settings !== acpSettings(request)) throw Error('agy_policy_unconfirmed');
+    const guardMode = agyModeFor(request.mode);
     const modeId = acpSessionMode(request.mode);
     let sessionId: string | undefined = request.sessionId;
     let submitted = false;
@@ -309,24 +331,47 @@ export class AgyAcpAdapter implements BridgeAdapter {
           sessionId = created?.sessionId;
           if (!sessionId || !uuid.test(sessionId)) throw Error('agy_acp_protocol_error');
         }
-        onSession?.(sessionId);
-
         const setOption = async (configId: string, value: string) => {
-          await client.request('session/set_config_option', {sessionId, configId, value}).catch(() => {});
+          const rejected = () => Error('agy_' + configId + '_rejected');
+          const result = await client.request('session/set_config_option', {sessionId, configId, value})
+            .catch(error => {
+              if (client.dead || signal?.aborted) throw error;
+              if (error.code === -32601) throw new UnsupportedAcpConfig();
+              throw rejected();
+            });
+          const options = result?.configOptions;
+          if (options === undefined) return; // Older servers acknowledge with an empty object.
+          if (!Array.isArray(options)) throw rejected();
+          const current = (id: string) => options.find(item => item?.id === id)?.currentValue;
+          const actual = current(configId);
+          if (request.effort && (configId === 'model' || (configId === 'mode' && !request.model))) {
+            const levels = options.find(item => item?.id === 'thought_level')?.options;
+            if (Array.isArray(levels) && levels.every(level => typeof level?.value === 'string') &&
+                !levels.some(level => level.value === request.effort)) throw Error('agy_thought_level_rejected');
+          }
+          if (actual === value || (actual === undefined && configId !== 'thought_level')) return;
+          const suffix = configId === 'model' && combinedAgyEffort(value);
+          if (suffix && actual === value.slice(0, -suffix.length - 1) && current('thought_level') === suffix) return;
+          throw rejected();
         };
         await setOption('mode', modeId);
         if (request.model) await setOption('model', request.model);
         if (request.effort) await setOption('thought_level', request.effort);
+        onSession?.(sessionId);
 
         client.onPermission = async params => {
+          if (params?.sessionId !== sessionId) {
+            guardDenied = true;
+            return cancelledPermission;
+          }
           const toolCall = normalizeAcpToolCall(params);
           const verdict = await decide(root, toolCall, undefined, guardMode).catch(() => ({decision: 'deny'}));
           const allow = verdict.decision === 'allow';
-          if (!allow) guardDenied = true;
           const optionId = selectPermissionOption(params?.options, allow);
+          if (!allow || !optionId) guardDenied = true;
           return optionId
             ? {outcome: {outcome: 'selected', optionId}}
-            : {outcome: {outcome: 'cancelled'}};
+            : cancelledPermission;
         };
 
         client.onUpdate = params => {

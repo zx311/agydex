@@ -1564,10 +1564,11 @@ export async function readTranscript(
   const usage = tokenUsage.result();
   const earlierSettings = truncatedFile && (model === undefined || effort === undefined)
     ? await sniffLatestSettings(provider, targetFile) : {};
+  model ??= earlierSettings.model;
   effort ??= earlierSettings.effort;
   const binding = index.bySession.get(key);
   const responder = resolveSide(provider, [
-    ['transcript', {model: model ?? earlierSettings.model, effort}],
+    ['transcript', {model, effort}],
     ['binding', {model: binding?.modelOverride, effort: binding?.effortOverride}],
     ['log', index.logMeta.get(key) ?? {}],
     ['config', configuredSettings(provider, cfg.configDefaults)]

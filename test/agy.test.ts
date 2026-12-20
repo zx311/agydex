@@ -26,6 +26,10 @@ const envelope = () => ({conversation_id:randomUUID(),status:'SUCCESS',response:
 test('agy protocol preserves structured outcome and treats denials and empty replies as incomplete',() => {
   const good = envelope();
   assert.equal(parseAgy(stream(good)).answer,body.answer);
+  for (const phrase of ["isn't", 'isn’t', 'is not', 'not']) {
+    assert.equal(parseAgy({exitCode:1,stderr:`Effort ${phrase} adjustable for Orchestrator (Neon)`}).status,'agy_thought_level_rejected');
+  }
+  assert.equal(parseAgy({exitCode:1,stderr:'Model does not support --effort'}).status,'agy_thought_level_rejected');
   const withSummary = stream({...good,structured_output:{...body,summary:'Short handoff'}});
   assert.equal(parseAgy(withSummary).answer,body.answer);
   assert.equal(parseAgy(stream({...good,structured_output:{...body,answer:'',summary:'legacy'}})).status,'empty_response');
@@ -87,6 +91,8 @@ test('reverse delegate uses a read-only profile, isolated bindings, scoped overr
     assert.equal(settings.useG1Credits,false);
     assert.equal(settings.allowNonWorkspaceAccess,false);
     assert.ok(settings.permissions.deny.includes('mcp(*)'));
+    assert.ok(settings.permissions.deny.some(rule => rule.endsWith('/.env)')));
+    assert.ok(settings.permissions.deny.some(rule => rule.endsWith('/.git)')));
     assert.ok(settings.permissions.deny.includes('write_file(*)'));
     assert.ok(settings.permissions.deny.includes('command(*)'));
     assert.deepEqual(settings.permissions.allow,['read_file('+(await fs.realpath(project)).replaceAll('\\','/')+')']);
@@ -296,22 +302,72 @@ test('ask_agy supports scratch and workspace write modes with consent, and agy-a
 
   // 2. AGY ACP adapter exercises session/new, session/load, in-process permission guard, and auto fallback.
   const fixtureScript = fileURLToPath(new URL('./fixtures/agy-acp.cjs', import.meta.url));
+  const policies = [];
   const acp = new AgyAcpAdapter(process.execPath, {
     idleMs: 250,
-    probe: async () => ({exitCode: 0, reason: '', stdout: '--stdio --sandbox --include-default-customizations', stderr: ''}),
-    connect: (exe, _args, dir, env) => new AcpTransport(exe, [fixtureScript], dir, env)
+    probe: async (_, args) => ({exitCode: 0, reason: '', stdout: args.length === 1 ? '--settings' : '--stdio --sandbox --include-default-customizations', stderr: ''}),
+    connect: (exe, args, dir, env) => {
+      assert.equal(args[0],'--settings');
+      assert.deepEqual(args.slice(2),['acp','--stdio','--sandbox','--include-default-customizations=false']);
+      const {permissions} = JSON.parse(args[1]);
+      assert.deepEqual(permissions.allow,[]);
+      assert.ok(permissions.deny.includes('mcp(*)'));
+      policies.push(permissions);
+      return new AcpTransport(exe, [fixtureScript], dir, env);
+    }
   });
   t.after(() => acp.close());
   const acpRt = {state, scratch, adapter: acp, config: {agyAdapter: 'acp' as const}};
   const textResult = await delegate({input:'WITH_SUMMARY',ephemeral:true},undefined,acpRt,'agy');
   assert.match(textResult.answer, /^mode=plan/);
+  for (const model of ['removed', 'mismatch', 'malformed']) {
+    const rejected = await delegate({input:'NO_SEND',ephemeral:true,model},undefined,acpRt,'agy');
+    assert.equal(rejected.status, 'agy_model_rejected');
+  }
+  assert.ok(policies[0].deny.includes('read_file(*)'));
+  const managed = await delegate({input:'NO_SEND',ephemeral:true,model:'managed-model',effort:'high'},undefined,acpRt,'agy');
+  assert.equal(managed.status,'agy_thought_level_rejected');
+  assert.equal(managed.dispatched,false);
+  const automatic = await delegate({input:'NO_SEND',ephemeral:true},undefined,
+    {...acpRt,config:{...acpRt.config,agyEffort:'medium'}},'agy');
+  assert.equal(automatic.status,'agy_thought_level_rejected');
+  assert.equal(automatic.dispatched,false);
+  const split = await delegate({input:'SPLIT',ephemeral:true,model:'split-max'},undefined,acpRt,'agy');
+  assert.equal(split.status,'ok');
+  let prints = 0;
+  const print = {name:'agy' as const, execute: async () => {
+    prints++;
+    return {status:'ok',answer:'print',commands:[]};
+  }};
+  const auto = {state, config:{}, agyAdapters:{acp,print}};
+  const ask = model => delegate({input:'TEST',ephemeral:true,model},undefined,auto,'agy');
+  assert.equal((await ask('removed')).status,'agy_model_rejected');
+  assert.equal(prints,0);
+  const fallback = await ask('unsupported');
+  assert.equal(fallback.fallbackReason,'agy_acp_config_unsupported');
+  assert.equal(prints,1);
+  const combined = await delegate({input:'COMBINED',ephemeral:true,model:'family-max'},undefined,
+    {...acpRt, config:{...acpRt.config, agyEffort:'low'}},'agy');
+  assert.equal(combined.status, 'ok');
+  assert.equal(combined.effectiveEffort, null);
+  assert.match(combined.answer, /model=family-max;effort=max/);
+  const conflict = await delegate({input:'NO_SEND',ephemeral:true,model:'family-max',effort:'low'},undefined,acpRt,'agy');
+  assert.equal(conflict.status, 'agy_effort_conflict');
   const acpConv = randomUUID();
   const validWrite = await delegate({
     projectDir: project, conversationId: acpConv, input: 'TRY_VALID_WRITE', mode: 'implement', allowWrite: true, writeTarget: 'workspace',
     model: 'gemini-4-neon', effort: 'xhigh'
   }, undefined, acpRt, 'agy');
   assert.equal(validWrite.status, 'ok');
+  assert.deepEqual(policies.at(-1).ask,['read_file(*)','write_file(*)']);
+  assert.ok(policies.at(-1).deny.includes('command(*)'));
   assert.match(validWrite.answer, /mode=accept-edits;model=gemini-4-neon;effort=xhigh;approved=true/);
+  for (const input of ['TRY_VALID_WRITE ONLY_ALWAYS','TRY_OUTSIDE_WRITE ONLY_ALWAYS','TRY_VALID_WRITE OTHER_SESSION']) {
+    const refused = await delegate({projectDir:project,conversationId:acpConv,input,
+      mode:'implement',allowWrite:true,writeTarget:'workspace'},undefined,acpRt,'agy');
+    assert.equal(refused.guardDenied,true);
+    assert.match(refused.answer,/approved=false/);
+  }
   const deniedWrite = await delegate({
     projectDir: project, conversationId: acpConv, input: 'TRY_OUTSIDE_WRITE', mode: 'implement', allowWrite: true, writeTarget: 'workspace'
   }, undefined, acpRt, 'agy');
@@ -326,6 +382,26 @@ test('ask_agy supports scratch and workspace write modes with consent, and agy-a
   assert.equal(acpOther.status, 'ok');
   assert.equal(acpOther.resumed, false);
   assert.notEqual(acpOther.sessionId, validWrite.sessionId);
+});
+
+test('AGY combined overrides reject conflicts before prepare and never revive stale effort', async t => {
+  const state = await fs.mkdtemp(path.join(os.tmpdir(),'agy-overrides-'));
+  t.after(() => fs.rm(state,{recursive:true,force:true}));
+  const conversationId = randomUUID(), sessionId = randomUUID();
+  let probes = 0;
+  const runtime = {state, config:{}, adapter:{name:'agy' as const,
+    prepare:async () => { probes++; },
+    execute:async () => ({status:'ok', sessionId, commands:[], answer:'done'})}};
+  const ask = options => delegate({input:'test',conversationId,...options},undefined,runtime,'agy');
+  const set = options => session({action:'set_overrides',conversationId,...options},runtime,'agy');
+  assert.equal((await set({effort:'low'})).status,'ok');
+  assert.equal((await set({model:'family-high'})).status,'ok');
+  assert.equal((await set({effort:'low'})).status,'agy_effort_conflict');
+  assert.equal((await ask({effort:'low'})).status,'agy_effort_conflict');
+  assert.equal(probes,0);
+  assert.equal((await ask({model:'bare'})).effectiveEffort,null);
+  assert.equal((await ask({model:'family-max',effort:'max'})).status,'ok');
+  assert.equal((await ask({model:'bare'})).effectiveEffort,null);
 });
 
 test('AGY adapter selection defaults to ACP and falls back to print before dispatch', async () => {

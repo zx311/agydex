@@ -1,9 +1,9 @@
-import {run, childEnv, preflight, failure} from '../runner.ts';
+import {run, childEnv, preflight, failure, type ExecFlags} from '../runner.ts';
 import {fileURLToPath} from 'node:url';
 import {codexContextArgs} from './codex-options.ts';
 import {isWindowsSandboxSetupError, windowsSandboxSetupFailed} from './windows-sandbox.ts';
 import type {CodexAdapter, ExecRequest} from './types.ts';
-export function invocation(r: ExecRequest, workspace: string, prompt: string) {
+export function invocation(r: ExecRequest, workspace: string, prompt: string, flags?: ExecFlags) {
   const write = ['implement','verify'].includes(r.mode);
   const args = ['exec','--sandbox',write?'workspace-write':'read-only','-C',workspace,'--ignore-user-config','--ignore-rules','--skip-git-repo-check','--json',
     ...codexContextArgs,
@@ -13,17 +13,24 @@ export function invocation(r: ExecRequest, workspace: string, prompt: string) {
   if (r.model) args.push('--model',r.model);
   args.push('--output-schema',fileURLToPath(new URL('./outcome.json',import.meta.url)));
   args.push('-c',write?'windows.sandbox="elevated"':'windows.sandbox="unelevated"');
-  if (r.effort) args.push('-c','model_reasoning_effort='+JSON.stringify(r.effort));
+  if (flags?.noReadMemories && !r.sessionId) args.push('--no-read-memories');
+  if (r.effort) {
+    if (flags?.effort) args.push('--effort',r.effort);
+    else args.push('-c','model_reasoning_effort='+JSON.stringify(r.effort));
+  }
   if (r.sessionId) args.push('resume',r.sessionId);
   return {args:[...args,'-'],input:prompt};
 }
 
 export function createExecAdapter(exe: string, invoke = run, authMode: 'chatgpt' | 'any' = 'chatgpt'): CodexAdapter {
+  let flags: ExecFlags | undefined;
   return {
     name: 'exec',
-    prepare: (cwd, deadline, signal) => preflight(exe, cwd, deadline, signal, invoke, authMode),
+    async prepare(cwd, deadline, signal) {
+      flags = await preflight(exe, cwd, deadline, signal, invoke, authMode);
+    },
     async execute(request, workspace, prompt, deadline, signal, onDispatch, onSession) {
-      const call = invocation(request, workspace, prompt);
+      const call = invocation(request, workspace, prompt, flags);
       const guardWindowsSetup = process.platform === 'win32' && ['implement','verify'].includes(request.mode);
       if (signal?.aborted || Date.now() >= deadline) throw Error(signal?.aborted ? 'cancelled' : 'timed_out');
       if (request.sessionId) onSession?.(request.sessionId);
@@ -58,7 +65,7 @@ function stopForSandboxSetupError(line: string, stream: 'stdout' | 'stderr') {
   let event;
   try { event = JSON.parse(line); } catch { return; }
   const command = event?.type === 'item.completed' && event.item?.type === 'command_execution' && event.item.exit_code !== 0;
-  const failure = event?.type === 'turn.failed' || event?.type === 'error';
+  const failure = event?.type === 'turn.failed' || (event?.type === 'error' && event.severity !== 'warning');
   const output = command ? event.item.aggregated_output : failure ? event.error?.message ?? event.message : undefined;
   return isWindowsSandboxSetupError(output) ? windowsSandboxSetupFailed : undefined;
 }

@@ -37,6 +37,11 @@ async function setup(t,write = false,readiness = 'ready') {
   return {cwd,app,ask,conversationId,runtime,transports,deadline};
 }
 
+test('model/list follows cursors without opening a thread', async t => {
+  const {app, deadline} = await setup(t);
+  assert.deepEqual(await app.listModels(deadline()), [{model:'one'}, {model:'two'}]);
+});
+
 test('app-server setup saves an external home only after ChatGPT login',async t => {
   const base = await fs.mkdtemp(path.join(os.tmpdir(),'bridge-app-server-setup-'));
   t.after(() => fs.rm(base,{recursive:true,force:true}));

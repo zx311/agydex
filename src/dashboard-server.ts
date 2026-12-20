@@ -3,14 +3,14 @@ import path from 'node:path';
 import {randomBytes, timingSafeEqual} from 'node:crypto';
 import * as fs from 'node:fs/promises';
 import {fileURLToPath} from 'node:url';
-import {configureAppServerHome, loadConfig, saveConfig} from './config.ts';
+import {findCodex, findAgy, configureAppServerHome, loadConfig, saveConfig} from './config.ts';
 import {authenticateAppServerHome, defaultAppServerHome} from './app-server-setup.ts';
 import {clearStaleLock, dismissVersionChanges, runDoctor, versionChangeExpired} from './compat.ts';
 import {readActiveRuns, readBindings, stateDir, withBindingsLock} from './state.ts';
 import {session} from './bridge.ts';
 import {readSharedInstructions, writeSharedInstructions, sharedInstructionsPath, SHARED_INSTRUCTIONS_MAX_CHARS} from './instructions.ts';
 import {listTranscripts, readTranscript, type TranscriptProvider, type TranscriptRoots} from './transcripts.ts';
-import {discoverModels, readCodexContextWindows} from './models.ts';
+import {codexCacheSignature, discoverModels, readCodexContextWindows} from './models.ts';
 import {bridgeConfig, installRoot, isManaged, readVersion, resolvedNodeExe, validVersion} from '../launcher.mjs';
 import {openBundle, repository} from './release-format.mjs';
 import {checkForRelease, detectUpdateMode, fetchRelease, stageRelease, updateSourceRepo, versionOf} from './release-update.ts';
@@ -157,7 +157,7 @@ export async function startDashboard(options: DashboardOptions = {}): Promise<Da
     ? validVersion(path.basename(repoRoot)) && path.relative(path.join(managedRoot, 'versions'), path.dirname(repoRoot)) === ''
     : isManaged(repoRoot);
   let cachedDoctor: ReturnType<typeof runDoctor> | undefined;
-  let cachedModels: ReturnType<typeof discoverModels> | undefined;
+  let cachedModels: {key: string; signature: string; expires: number; result: ReturnType<typeof discoverModels>} | undefined;
   let releaseCheck: ReturnType<typeof latestRelease> | undefined;
   let releaseUpdate: AbortController | undefined;
   let appServerSetup: AbortController | undefined;
@@ -428,15 +428,37 @@ export async function startDashboard(options: DashboardOptions = {}): Promise<Da
       }
       if (pathname === '/api/models' && req.method === 'GET') {
         const refresh = parsedUrl.searchParams.get('refresh') === '1';
-        if (refresh) cachedContextWindows = undefined;
-        if (!cachedModels || refresh) {
+        const config = await loadConfig(configPath);
+        const binaries = await Promise.all([findCodex, findAgy].map(async find => {
+          try {
+            const exe = await find(config);
+            const stat = await fs.stat(exe);
+            return [exe, stat.mtimeMs, stat.size];
+          } catch { return null; }
+        }));
+        const key = JSON.stringify([config.appServerHome, config.adapter, config.codexAuthMode, binaries]);
+        const codexHomeDirs = options.home ? [path.join(options.home, '.codex')] : undefined;
+        const signature = await codexCacheSignature({appServerHome: config.appServerHome, codexHomeDirs});
+        if (refresh || cachedModels?.key !== key || cachedModels.signature !== signature || Date.now() >= cachedModels.expires) {
+          if (refresh || cachedModels) cachedContextWindows = undefined;
           const discover = options.discoverModels ?? discoverModels;
-          const codexHomeDirs = options.home ? [path.join(options.home, '.codex')] : undefined;
-          const pending = loadConfig(configPath).catch(() => ({})).then(config => discover({config, ...(codexHomeDirs ? {codexHomeDirs} : {})}));
-          cachedModels = pending;
-          void pending.catch(() => { if (cachedModels === pending) cachedModels = undefined; });
+          const previous = cachedModels?.key === key ? cachedModels.result : undefined;
+          const result = discover({config, codexHomeDirs}).then(async catalogs => {
+            const old = await previous?.catch(() => undefined);
+            for (const provider of ['codex', 'agy'] as const) {
+              if (!catalogs[provider].models.length && old?.[provider].models.length)
+                catalogs[provider] = {...old[provider], stale: true};
+            }
+            if (cachedModels?.result === result) {
+              const incomplete = [catalogs.codex, catalogs.agy].some(c => c.stale || !c.models.length);
+              cachedModels.expires = Date.now() + (incomplete ? 60_000 : 6 * 60 * 60 * 1000);
+            }
+            return catalogs;
+          });
+          cachedModels = {key, signature, expires: Infinity, result};
+          void result.catch(() => { if (cachedModels?.result === result) cachedModels = undefined; });
         }
-        json(res, 200, await cachedModels);
+        json(res, 200, await cachedModels.result);
         return;
       }
       if (pathname === '/api/config/app-server' && req.method === 'POST') {
@@ -493,7 +515,6 @@ export async function startDashboard(options: DashboardOptions = {}): Promise<Da
             codex: current.codex, agy: current.agy}, configPath);
         });
         cachedDoctor = undefined;
-        cachedModels = undefined;
         cachedContextWindows = undefined;
         json(res, 200, saved);
         return;
@@ -558,7 +579,7 @@ export async function startDashboard(options: DashboardOptions = {}): Promise<Da
           scope: body.scope,
           model: body.model,
           effort: body.effort
-        }, {state}, provider);
+        }, {state, config: provider === 'agy' ? await loadConfig(configPath) : undefined}, provider);
         json(res, result.status === 'ok' ? 200 : 400, result);
         return;
       }

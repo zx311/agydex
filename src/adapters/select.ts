@@ -5,7 +5,7 @@ import {AppServerAdapter} from './codex-app-server.ts';
 import {createExecAdapter} from './codex-exec.ts';
 import {AgyAcpAdapter} from './agy-acp.ts';
 import {createAgyAdapter} from './agy.ts';
-import type {BridgeAdapter, CodexAdapter} from './types.ts';
+import type {BridgeRequest, BridgeAdapter, CodexAdapter} from './types.ts';
 import type {Config} from '../config.ts';
 
 const servers = new Map<boolean,{key:string; adapter:AppServerAdapter}>();
@@ -20,7 +20,7 @@ export async function closeServers() {
   await Promise.allSettled(closing);
 }
 export async function selectAgyAdapter(config: Config, exe: string, state: string, cwd: string, deadline: number, signal?: AbortSignal,
-    supplied?: {acp?: BridgeAdapter; print?: BridgeAdapter}): Promise<{adapter: BridgeAdapter; fallbackReason?: string}> {
+    supplied?: {acp?: BridgeAdapter; print?: BridgeAdapter}, request?: BridgeRequest): Promise<{adapter: BridgeAdapter; fallbackReason?: string}> {
   const strategy = config.agyAdapter ?? 'auto';
   const printAdapter = supplied?.print ?? createAgyAdapter(exe, state);
   let fallbackReason: string | undefined;
@@ -35,7 +35,7 @@ export async function selectAgyAdapter(config: Config, exe: string, state: strin
       acp = acpServer.adapter;
     }
     try {
-      await acp.prepare?.(cwd, deadline, signal);
+      await acp.prepare?.(cwd, deadline, signal, request);
       return {adapter: acp, fallbackReason};
     } catch (error) {
       if (strategy !== 'auto' || signal?.aborted || Date.now() >= deadline || error.message === 'cleanup_failed') throw error;

@@ -8,6 +8,7 @@ import {randomUUID} from 'node:crypto';
 import {PassThrough} from 'node:stream';
 import {createInterface} from 'node:readline';
 import {delegate, session, validate} from '../src/bridge.ts';
+import {isWindowsSandboxSetupError} from '../src/adapters/windows-sandbox.ts';
 import {invocation, parse, createExecAdapter} from '../src/adapters/codex-exec.ts';
 import {childEnv, run, preflight} from '../src/runner.ts';
 import {bindingKey, withLock} from '../src/state.ts';
@@ -343,6 +344,18 @@ test('discover most recent installed executable when a pinned version disappears
   assert.equal(await findCodex({codex:path.join(bin,'missing','codex.exe')}),await fs.realpath(path.join(bin,'newer','codex.exe')));
 });
 
+test('exec selects supported CLI flags and recognizes explicit MXC launch failures', () => {
+  const request = {mode:'ask' as const,input:'x',effort:'high'};
+  const flags = {effort:true,noReadMemories:true};
+  const current = invocation(request,process.cwd(),'x',flags).args;
+  assert.equal(current[current.indexOf('--effort')+1],'high');
+  assert.ok(current.includes('--no-read-memories'));
+  assert.ok(!invocation({...request,sessionId:randomUUID()},process.cwd(),'x',flags).args.includes('--no-read-memories'));
+  assert.ok(invocation(request,process.cwd(),'x').args.includes('model_reasoning_effort="high"'));
+  assert.equal(isWindowsSandboxSetupError('MXC launcher: CreateProcessSecurityEnvironment failed'),true);
+  assert.equal(isWindowsSandboxSetupError('exit code 1000001'),false);
+});
+
 test('exec adapter runs a synthetic CLI over stdin and parses the protocol on resume', async t => {
   const f = await fixture(t);
   const shim = path.join(f.base,'offline-codex.cjs');
@@ -356,6 +369,8 @@ test('exec adapter runs a synthetic CLI over stdin and parses the protocol on re
     "if (!input.includes('private prompt text') || !args.includes('read-only') || !args.includes('--output-schema')) process.exit(2);",
     "const emit = event => console.log(JSON.stringify(event));",
     "emit({type:'thread.started',thread_id:" + JSON.stringify(id) + "});",
+    "emit({type:'error',severity:'warning',message:'minor warning'});",
+    "emit({type:'item.completed',item:{type:'tool_call',status:'completed'}});",
     "emit({type:'item.completed',item:{type:'command_execution',exit_code:0,status:'completed'}});",
     "emit({type:'item.completed',item:{type:'agent_message',text:JSON.stringify({taskStatus:'completed',answer:args.includes('resume')?'resumed':'first',summary:'short',testsRun:[],untested:[]})}});",
     "emit({type:'turn.completed'}); }); }"
