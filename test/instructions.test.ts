@@ -151,7 +151,8 @@ test('delegation injects instruction context for fresh sessions and respects eac
   assert.equal(first.resumed, false);
   assert.match(prompts[0], /Act as one external agent\./);
   assert.match(prompts[0], /active shell syntax and available tools/);
-  assert.match(prompts[0], /Batch cohesive file edits cleanly/);
+  assert.match(prompts[0], /read-only shell queries.*No edits or tests/);
+  assert.doesNotMatch(prompts[0], /Batch cohesive file edits cleanly/);
   assert.match(prompts[0], /Do not run tests in read-only modes/);
   assert.match(prompts[0], /Priority paths: \["src(?:\\\/|\\\\|\/)main\.ts"\]/);
   const resumed = await ask({paths: []}, {}, false, false);
@@ -181,6 +182,7 @@ test('delegation injects instruction context for fresh sessions and respects eac
   await ask(write, {projectInstructions: 'off'}, false, false);
   const scratchRun = await ask({mode: 'implement', allowWrite: true, input: 'Implement and run the full regression suite'}, {}, false, true);
   assert.equal(path.dirname(scratchRun.workspace!), scratch);
+  assert.match(prompts.at(-1)!, /scratch copy.*Batch cohesive file edits cleanly/);
   assert.match(prompts.at(-1)!, /run the full regression suite\n\nVerification: Run only targeted regression checks for changed behavior/);
   const verified = await ask({mode: 'verify', allowWrite: true, paths: undefined}, {}, false, false);
   assert.equal(verified.sessionId,scratchRun.sessionId);
@@ -205,6 +207,7 @@ test('plain tasks retain accuracy and safety without project overhead on both ro
       const result = await delegate({conversationId,input},undefined,runtime,provider);
       assert.equal(result.status,'ok');
       assert.ok(prompts.at(-1)!.includes(input));
+      assert.match(prompts.at(-1)!, /Conversation only. No file access, commands or tests/);
     }
     assert.match(prompts[0],/Never delegate.*access credentials.*version control/);
     assert.match(prompts[0],/Reuse valid evidence and any host-supplied analysis or plan.*avoid repeating full investigations, redesigns/);
@@ -212,6 +215,59 @@ test('plain tasks retain accuracy and safety without project overhead on both ro
     assert.match(prompts[0],/Give one complete deliverable/);
     assert.doesNotMatch(prompts.join(' '),/active shell syntax|Batch cohesive|Project instruction files/);
     assert.doesNotMatch(prompts[1],/Act as one external agent/);
+  }
+});
+
+test('each turn describes the current sandbox, including verify to implement on the same binding', async t => {
+  const base = await tempDirectory(t);
+  const projectDir = path.join(base,'project');
+  await fs.mkdir(projectDir);
+  await fs.writeFile(path.join(projectDir,'app.ts'),'export {};');
+  for (const name of ['exec','app-server','agy','agy-acp'] as const) {
+    const provider = name.startsWith('agy') ? 'agy' : 'codex';
+    const conversationId = randomUUID();
+    let prompt = '';
+    const adapter = {name, async execute(request, _workspace, text) {
+      prompt = text;
+      return {status:'ok', sessionId:request.sessionId ?? randomUUID(),answer:'Fixture'};
+    }};
+    const runtime = {state:base,scratch:path.join(base,'scratch'),adapter,config:{sharedInstructionsEnabled:false}};
+    const args = {projectDir,conversationId,paths:['app.ts'],input:'Inspect app.ts'};
+    for (const mode of ['review','implement','verify','implement'] as const) {
+      const readOnly = mode === 'review';
+      const result = await delegate({...args,mode,...(readOnly ? {ephemeral:true} :
+        {allowWrite:true,writeTarget:'workspace' as const})},undefined,runtime,provider);
+      assert.equal(result.status,'ok');
+      if (mode === 'verify') assert.equal(result.resumed,true);
+      assert.match(prompt,/Skip unavailable actions.*Never retry denied operations/);
+      if (provider === 'agy') {
+        assert.match(prompt,/absolute paths.*list_dir.*read_file or view_file/);
+        assert.equal(prompt.includes('edit_file'),!readOnly);
+        if (mode === 'verify') {
+          assert.match(prompt,/Use run_command only for host-assigned targeted checks/);
+          assert.doesNotMatch(prompt,/No run_command/);
+        } else {
+          assert.match(prompt,/No run_command or shell.*rg, Get-ChildItem, Select-String/);
+          assert.doesNotMatch(prompt,/active shell syntax|Run only targeted regression checks|Use run_command/);
+        }
+      } else {
+        assert.match(prompt,/Offline sandbox, no elevation or approvals/);
+        assert.doesNotMatch(prompt,/run_command|list_dir/);
+      }
+      assert.equal(prompt.includes('Verification: Run only targeted'),!readOnly && (provider === 'codex' || mode === 'verify'));
+    }
+    const copy = await delegate({...args,mode:'implement',allowWrite:true},undefined,runtime,provider);
+    assert.equal(copy.status,'ok');
+    assert.match(prompt,/only the scratch copy/);
+    const empty = await delegate({ephemeral:true,input:'Check scratch',mode:'verify',allowWrite:true},undefined,runtime,provider);
+    assert.equal(empty.status,'ok');
+    if (name === 'agy-acp') {
+      assert.match(prompt,/Conversation only/);
+      assert.doesNotMatch(prompt,/Use run_command|Run only targeted|edit_file/);
+    } else {
+      assert.match(prompt,/only the scratch copy/);
+      assert.match(prompt,/Verification: Run only targeted/);
+    }
   }
 });
 

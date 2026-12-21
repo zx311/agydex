@@ -4,10 +4,10 @@ import {mkdirSync,readFileSync,writeFileSync,renameSync,rmSync} from 'node:fs';
 import {stateDir} from './state.ts';
 import type {Provider} from './adapters/types.ts';
 
-export const ASYNC_DEFAULT_TIMEOUT_MS = 600000;
-export const DEFAULT_JOB_WAIT_MS = 170000;
+export const ASYNC_DEFAULT_TIMEOUT_MS = 1_200_000;
+// Provider names identify the child. Leave 10s below the observed host RPC deadlines.
+export const jobWaitLimit = (provider: Provider) => provider === 'agy' ? 290000 : 170000;
 export const MIN_JOB_WAIT_MS = 100;
-export const MAX_JOB_WAIT_MS = DEFAULT_JOB_WAIT_MS;
 const MAX_RETAINED_JOBS = 32;
 const uuid = /^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i;
 
@@ -34,7 +34,7 @@ interface JobRecord {
   result?: any;
 }
 
-export function validateJobRequest(value: unknown): JobRequest {
+export function validateJobRequest(value: unknown, provider: Provider = 'codex'): JobRequest {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw Error('invalid_arguments');
   const r = value as Record<string, unknown>;
   if (Object.keys(r).some(key => !['action', 'jobId', 'waitMs'].includes(key))) throw Error('invalid_arguments');
@@ -46,7 +46,7 @@ export function validateJobRequest(value: unknown): JobRequest {
   }
   if (typeof r.jobId !== 'string' || !uuid.test(r.jobId)) throw Error('invalid_job_id');
   if (r.action === 'wait') {
-    if (r.waitMs !== undefined && (!Number.isInteger(r.waitMs) || (r.waitMs as number) < MIN_JOB_WAIT_MS || (r.waitMs as number) > MAX_JOB_WAIT_MS))
+    if (r.waitMs !== undefined && (!Number.isInteger(r.waitMs) || (r.waitMs as number) < MIN_JOB_WAIT_MS || (r.waitMs as number) > jobWaitLimit(provider)))
       throw Error('invalid_wait');
     return {action: 'wait', jobId: r.jobId, ...(r.waitMs !== undefined ? {waitMs: r.waitMs as number} : {})};
   }
@@ -247,7 +247,7 @@ export class JobManager {
 
     if (req.action === 'wait' || req.action === 'join') {
       if (job.status === 'running') {
-        await waitFor(job.done, req.action === 'join' ? undefined : req.waitMs ?? DEFAULT_JOB_WAIT_MS, waitSignal);
+        await waitFor(job.done, req.action === 'join' ? undefined : req.waitMs ?? jobWaitLimit(provider), waitSignal);
       }
       return this.snapshot(job);
     }

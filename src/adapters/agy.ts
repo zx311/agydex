@@ -304,13 +304,8 @@ export function createAgyAdapter(exe: string, state: string, invoke = run): Brid
       if (request.effort) args.push('--effort',request.effort);
       if (request.sessionId) args.push('--conversation',request.sessionId);
       args.push('--print-timeout',Math.max(1,Math.ceil((deadline-Date.now())/1000))+'s','-p','');
-      const scopeHint = guardMode === 'ro'
-        ? 'Use native read_file with absolute paths for files and directory listings.'
-        : guardMode === 'edit'
-          ? 'Use native read/write/edit tools with absolute paths strictly inside this workspace. Do not run shell commands.'
-          : 'Use native read/write/edit tools and run only host-assigned targeted checks inside this workspace sandbox.';
       const body = request.sessionId ? prompt : [
-        root ? 'Authorized project root (absolute path): '+JSON.stringify(root)+'. '+scopeHint :
+        root ? 'Authorized project root (absolute path): '+JSON.stringify(root)+'.' :
           'This request has no project directory. Answer using the conversation only.',
         prompt,'Return one JSON object with taskStatus (completed, partial or blocked), complete answer, testsRun and untested. Use blocked for unavailable evidence or actions.'
       ].join('\n\n');

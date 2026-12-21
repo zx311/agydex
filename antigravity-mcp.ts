@@ -6,7 +6,7 @@ import {validateConfigObject, type AutoOpenDashboard} from './src/config.ts';
 import {bridgeConfig} from './launcher.mjs';
 import {closeServers} from './src/adapters/select.ts';
 import {dashboardPath, startDashboard, type DashboardHandle} from './src/dashboard-server.ts';
-import {ASYNC_DEFAULT_TIMEOUT_MS, DEFAULT_JOB_WAIT_MS, JobManager, MAX_JOB_WAIT_MS, MIN_JOB_WAIT_MS, validateJobRequest} from './src/jobs.ts';
+import {ASYNC_DEFAULT_TIMEOUT_MS, jobWaitLimit, JobManager, MIN_JOB_WAIT_MS, validateJobRequest} from './src/jobs.ts';
 
 import {modes} from './src/adapters/types.ts';
 const versions = ['2025-11-25','2025-06-18','2025-03-26','2024-11-05'];
@@ -25,6 +25,7 @@ const sessionConversationId = {type:'string',minLength:1,maxLength:512,
 const reviewContext = {type:'string',maxLength:6000,description:'Optional review-only short approved excerpt or constraints.'};
 const requestKey = {type:'string',format:'uuid',description:'Save distinct UUID for each authorized step or correction. Reuse on timeout/lost reply.'};
 const reviewBase = {type:'string',description:'Optional review-only baseline commit (HEAD or 7-64 hex) with explicit text paths for bounded diff.'};
+const runningGuidance = 'Follow nextAction directly on this job unless RPC limits require bounded wait. No routine progress probes or duplicate work.';
 const hostGuidance = [
   '1:1 host-to-child binding: use Antigravity Conversation ID or generate one UUID per Codex conversation. Never borrow IDs from list or share across chats. Only explicit user requests permit newSession/ephemeral.',
   'Follow the user’s latest delegation and role choices, including corrections. Skip cost estimates.',
@@ -32,6 +33,7 @@ const hostGuidance = [
   `Check completeness and ambiguity before sending. Scale detail to complexity for first-pass accuracy. Budget 3000 Unicode code points (max ${MAX_DELEGATION_INPUT_CHARS}). Remove only redundancy before staging. No cumulative cap. Send deltas only with valid same-child context, restoring missing, uncertain or stale details.`,
   'Use fewest safe steps. Stage independent deliverables separately. Split cohesive work only if still over limit or unsafe in one step. Avoid bundling large rewrites.',
   'Reuse verified deliverables without needless rewriting. For one step report once. For multiple steps post a plan, delegate serially, report results and verification or blockers in 1-2 chat sentences before each next step, then close with key outcomes, checks and gaps only.',
+  'For long jobs with a matching job tool use async and omit initialWaitMs by default. While running follow nextAction, looping in one host tool call when supported. Under an RPC deadline use the longest safe bounded wait. Resume pending calls after a host yield. Set the outer yield long enough for the step when possible. On RPC timeout wait on the original requestKey as jobId without redispatch. Avoid duplicate edits and early acceptance work. Skip routine status, transcript, file and dashboard probes. Inspect on request, lost replies or concrete trouble. On done check result.status without polling again.',
   'Use returned progress directly to advance planned steps. Skip routine per-step audits, logs, retests and fixes; avoid re-reading confirmed context or full-file code reviews between steps, and defer host-only tests and lint to final verification unless a later step depends on them. Address explicit failures, blockers, serious errors, hard constraint violations or safety risks immediately, inspecting only the affected slice. Pause affected steps only.',
   'At completion verify combined results against original requirements using existing evidence, git diff or quiet lint as applicable. Batch remaining fixes and verify them.',
   'Respect authorization, read-only scope and independent review. Report blockers. On terminal quota take over per returned hostGuidance.'
@@ -42,16 +44,18 @@ const dashboardGuidance = (mode: AutoOpenDashboard) => mode === 'off'
   : mode === 'browser'
     ? `For dashboard.url or open_dashboard url, navigate to that loopback URL in the built-in side-panel browser (reuse 127.0.0.1 tab at pathname ${dashboardPath}). Only navigate; do not inspect dashboard content. If unavailable, offer the link.`
     : `For dashboard.url or open_dashboard url, share the loopback link. Only on request open in the built-in side-panel browser (reuse 127.0.0.1 tab at pathname ${dashboardPath}).`;
-const initialWaitMs = {type:'integer',minimum:0,maximum:MAX_JOB_WAIT_MS,
-  description:`Async first wait only. Omit for default, 0 for immediate return, or ${MIN_JOB_WAIT_MS}-${MAX_JOB_WAIT_MS} ms.`};
-const codexAsync = {type:'boolean',description:`Background (600s default). Wait up to ${DEFAULT_JOB_WAIT_MS / 1000}s inline. Use done.result or follow running.nextAction.`};
-const jobSchema = {
+const initialWaitMs = (limit:number) => ({type:'integer',minimum:0,maximum:limit,
+  description:`Omit by default. Override only for early return or RPC limits. Async first wait only, 0 for immediate return or ${MIN_JOB_WAIT_MS}-${limit} ms.`});
+const asyncOption = (limit:number) => ({type:'boolean',description:`Background (${ASYNC_DEFAULT_TIMEOUT_MS / 1000}s default). Wait up to ${limit / 1000}s inline. Use done.result or follow running.nextAction.`});
+const jobSchema = (limit:number) => ({
   type:'object',additionalProperties:false,required:['action'],properties:{
     action:{type:'string',enum:['status','wait','join','cancel','list']},
     jobId:{type:'string',description:'Job UUID from an async delegation call.'},
-    waitMs:{type:'integer',minimum:MIN_JOB_WAIT_MS,maximum:MAX_JOB_WAIT_MS,description:`Bounded wait ms for action=wait (default/max ${DEFAULT_JOB_WAIT_MS}).`}
+    waitMs:{type:'integer',minimum:MIN_JOB_WAIT_MS,maximum:limit,description:`Bounded wait ms for action=wait (default/max ${limit}).`}
   }
-};
+});
+const codexWait = jobWaitLimit('codex');
+const agyWait = jobWaitLimit('agy');
 const reviewModes = ['ask','analyze','plan','review'];
 const dashboardTool = {
   name:'open_dashboard',
@@ -68,25 +72,26 @@ const codexSessionTool = {
 };
 const codexJobTool = {
   name:'codex_job',description:'Inspect, wait/join, cancel, or list background ask_codex jobs. Wait wakes on completion; repeat wait only while running with the same jobId.',
-  inputSchema:jobSchema
+  inputSchema:jobSchema(codexWait)
 };
 const reviewCodexTool = {
   name:'review_codex', description:`Read-only Codex inquiry for subagents. ${stagedReview} Use the subagent Conversation ID.`,
   inputSchema:{type:'object',additionalProperties:false,required:['input','requestKey','conversationId'],properties:{
     input,mode:{type:'string',enum:reviewModes},
     newSession:{type:'boolean',description:'New child only on explicit user request.'},
-    ephemeral:{type:'boolean',description:'Unbound one-off only on explicit user request.'},async:codexAsync,initialWaitMs,
+    ephemeral:{type:'boolean',description:'Unbound one-off only on explicit user request.'},async:asyncOption(codexWait),initialWaitMs:initialWaitMs(codexWait),
     model:{type:'string'},effort:{type:'string'},
     requestKey,conversationId,projectDir,reviewBase,reviewContext,paths
   }}
 };
 function buildToolList(readOnly = false) {
   const askProperties: Record<string, any> = {
-    input, mode:{type:'string',enum:readOnly ? reviewModes : modes,default:'ask'},
+    input, mode:{type:'string',enum:readOnly ? reviewModes : modes,default:'ask',
+      description:'Read-only modes allow local inspection, no edits or tests. In implement/verify assign only sandbox-local targeted checks. No network or elevation.'},
     requestKey,conversationId,projectDir,reviewBase,reviewContext,paths,
     newSession:{type:'boolean',description:'New child only on explicit user request.'},
     ephemeral:{type:'boolean',description:'Unbound one-off only on explicit user request.'},
-    async:codexAsync,initialWaitMs,
+    async:asyncOption(codexWait),initialWaitMs:initialWaitMs(codexWait),
     fork:{type:'boolean',description:'Fork existing read-only binding for this conversationId in app-server.'},
     maxCommands:{type:'integer',minimum:1,maximum:1000,description:'App-server command limit.'},
     model:{type:'string'},effort:{type:'string'},
@@ -108,11 +113,12 @@ const toolList = buildToolList(false);
 
 function buildReverseTools(readOnly = false) {
   const askProperties: Record<string, any> = {
-    input,mode:{type:'string',enum:readOnly ? reviewModes : modes,default:'ask'},
+    input,mode:{type:'string',enum:readOnly ? reviewModes : modes,default:'ask',
+      description:'Read-only: native reads only. Implement: native reads and edits, no shell even for search. Supply known paths and keep command checks with the host. Only verify permits assigned targeted sandbox checks.'},
     requestKey,conversationId,projectDir,reviewBase,reviewContext,paths,
     newSession:{type:'boolean',description:'New child only on explicit user request.'},
     ephemeral:{type:'boolean',description:'Unbound one-off only on explicit user request.'},
-    async:{type:'boolean',description:'Background (600s default). Join inline. Use done.result or follow running.nextAction.'},initialWaitMs,
+    async:asyncOption(agyWait),initialWaitMs:initialWaitMs(agyWait),
     model:{type:'string'},effort:{type:'string'},
     timeoutMs:{type:'integer',minimum:100,maximum:3600000}
   };
@@ -131,7 +137,7 @@ function buildReverseTools(readOnly = false) {
     inputSchema:{...codexSessionTool.inputSchema,properties:{...codexSessionTool.inputSchema.properties,scope:{type:'string',enum:readOnly ? ['ro','all'] : ['ro','rw-scratch','rw-workspace','all']}}}
   },{
     name:'agy_job',description:'Inspect, wait/join, cancel, or list background ask_agy jobs. Cancelling wait/join leaves the job running.',
-    inputSchema:jobSchema
+    inputSchema:jobSchema(agyWait)
   }, dashboardTool];
 }
 const reverseTools = buildReverseTools(false);
@@ -141,8 +147,9 @@ export function serve(input = process.stdin, output = process.stdout, ask = dele
   const readOnly = !!options.readOnly;
   const provider = reverse ? 'agy' : 'codex';
   const tools = reverse ? (readOnly ? buildReverseTools(true) : reverseTools) : (readOnly ? buildToolList(true) : toolList);
-  const runningReceipt = result => ({...result,nextAction:{tool:provider+'_job',arguments:reverse ?
-    {action:'join',jobId:result.jobId} : {action:'wait',jobId:result.jobId,waitMs:DEFAULT_JOB_WAIT_MS}}});
+  const waitLimit = jobWaitLimit(provider);
+  const runningReceipt = result => ({...result,hostGuidance:runningGuidance,nextAction:{tool:provider+'_job',arguments:
+    {action:'wait',jobId:result.jobId,waitMs:waitLimit}}});
   const active = new Map<string | number,AbortController>();
   const jobs = new JobManager(receiptState);
   let dashboard: Promise<DashboardHandle> | undefined;
@@ -211,7 +218,7 @@ export function serve(input = process.stdin, output = process.stdout, ask = dele
         }
         if (isJob) {
           let jobReq;
-          try { jobReq = validateJobRequest(params.arguments); }
+          try { jobReq = validateJobRequest(params.arguments,provider); }
           catch (err) { return error(-32602, err.message); }
           const controller = new AbortController();
           active.set(id, controller);
@@ -244,11 +251,11 @@ export function serve(input = process.stdin, output = process.stdout, ask = dele
           // Waiting is transport policy, not part of the child request or idempotency key.
           if (Object.hasOwn(rest, 'initialWaitMs')) {
             const ms = rest.initialWaitMs;
-            if (!runAsync || !Number.isInteger(ms) || (ms !== 0 && ms < MIN_JOB_WAIT_MS) || ms > MAX_JOB_WAIT_MS)
+            if (!runAsync || !Number.isInteger(ms) || (ms !== 0 && ms < MIN_JOB_WAIT_MS) || ms > waitLimit)
               return error(-32602,'invalid_initial_wait');
             firstWait = ms;
             delete rest.initialWaitMs;
-          } else if (runAsync && !reverse) firstWait = DEFAULT_JOB_WAIT_MS;
+          } else if (runAsync) firstWait = waitLimit;
           args = rest;
         }
         const key = args?.requestKey;

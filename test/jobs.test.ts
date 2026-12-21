@@ -38,6 +38,8 @@ test('all delegation tools advertise and enforce prompt and path limits before d
     assert.match(hostInstructions,/fewest safe steps.*independent deliverables.*only if still over limit or unsafe/);
     assert.match(hostInstructions,/Reuse verified deliverables.*one step report once.*post a plan.*delegate serially.*before each next step.*key outcomes, checks and gaps only/);
     assert.match(hostInstructions,/Use returned progress directly.*Skip routine per-step audits, logs, retests and fixes/);
+    assert.match(hostInstructions,/omit initialWaitMs by default.*follow nextAction.*one host tool call.*longest safe bounded wait.*Resume pending calls/);
+    assert.match(hostInstructions,/Avoid duplicate edits and early acceptance work.*Skip routine status, transcript, file and dashboard probes.*lost replies.*result.status without polling again/);
     assert.match(hostInstructions,/avoid re-reading confirmed context or full-file code reviews between steps.*defer host-only tests and lint to final verification unless a later step depends on them/);
     assert.match(hostInstructions,/explicit failures, blockers, serious errors, hard constraint violations or safety risks immediately.*inspecting only the affected slice.*Pause affected steps only/);
     assert.match(hostInstructions,/At completion verify combined results against original requirements.*existing evidence.*Batch remaining fixes and verify them/);
@@ -63,7 +65,10 @@ test('all delegation tools advertise and enforce prompt and path limits before d
       assert.equal(properties.paths.maxItems,5);
       assert.match(properties.paths.description,/Omit auto-discovered rule files unless they are task targets/);
       assert.match(hostInstructions,/Summarize essential approved constraints.*discovery is off.*scratch/);
-      assert.equal(properties.initialWaitMs.maximum,170000);
+      const limit = client === 'codex' ? 290000 : 170000;
+      assert.equal(properties.initialWaitMs.maximum,limit);
+      assert.equal(listed.find(t => t.name === (client === 'codex' ? 'agy_job' : 'codex_job')).inputSchema.properties.waitMs.maximum,limit);
+      assert.match(properties.initialWaitMs.description,/Omit by default.*RPC limits/);
       assert.equal(properties.input.maxLength,4000);
       assert.match(properties.input.description,/3000.*goal, scope.*constraints, key examples, acceptance and sandbox-only checks/);
       for (const async of [false,true]) {
@@ -137,6 +142,8 @@ test('all delegation routes distinguish quota, recovery and explicit corrections
 test('validateJobRequest enforces action, UUID jobId, and bounded waitMs', () => {
   const id = randomUUID();
   assert.equal(validateJobRequest({action:'wait',jobId:id,waitMs:170000}).waitMs,170000);
+  assert.equal(validateJobRequest({action:'wait',jobId:id,waitMs:290000},'agy').waitMs,290000);
+  assert.throws(() => validateJobRequest({action:'wait',jobId:id,waitMs:290001},'agy'),/invalid_wait/);
   assert.deepEqual(validateJobRequest({action: 'list'}), {action: 'list'});
   assert.deepEqual(validateJobRequest({action: 'status', jobId: id}), {action: 'status', jobId: id});
   assert.deepEqual(validateJobRequest({action: 'wait', jobId: id, waitMs: 500}), {action: 'wait', jobId: id, waitMs: 500});
@@ -256,7 +263,8 @@ test('inline async waits use one job across RPC boundaries and return early on c
     };
     const result = id => JSON.parse(replies.get(id).result.content[0].text);
     const args = {conversationId:randomUUID(),requestKey:randomUUID(),input:'fixture',async:true};
-    for (const invalid of [-1,1,99,170001,100.1,'100',null]) {
+    const limit = reverse ? 290000 : 170000;
+    for (const invalid of [-1,1,99,limit+1,100.1,'100',null]) {
       const id = send(name,{...args,initialWaitMs:invalid});
       await flush();
       assert.equal(replies.get(id).error.code,-32602);
@@ -268,40 +276,35 @@ test('inline async waits use one job across RPC boundaries and return early on c
     const first = send(name,args);
     await flush();
     assert.equal(requests.length,1);
-    assert.equal(requests[0].request.timeoutMs,600000);
-    t.mock.timers.tick(169999);
-    await flush();
-    assert.ok(!replies.has(first));
-    t.mock.timers.tick(1);
-    await flush();
+    assert.equal(requests[0].request.timeoutMs,1_200_000);
+    // Replay a 489s job. No call should reach the host's 300s / 180s deadline.
     let last = first;
-    if (!reverse) {
-      const running = result(first);
-      assert.equal(running.status,'running');
-      assert.equal(running.jobId,args.requestKey);
-      assert.equal(running.nextAction.arguments.waitMs,170000);
-      last = send(running.nextAction.tool,running.nextAction.arguments);
+    let remaining = 489000;
+    while (remaining > limit) {
+      t.mock.timers.tick(limit-1);
       await flush();
-    }
-    t.mock.timers.tick(169999);
-    await flush();
-    assert.ok(!replies.has(last));
-    t.mock.timers.tick(1);
-    await flush();
-    if (!reverse) {
+      assert.ok(!replies.has(last));
+      t.mock.timers.tick(1);
+      await flush();
       const running = result(last);
       assert.equal(running.status,'running');
+      assert.equal(running.jobId,args.requestKey);
+      assert.match(running.hostGuidance,/Follow nextAction directly/);
+      assert.deepEqual(running.nextAction,{tool:reverse ? 'agy_job' : 'codex_job',
+        arguments:{action:'wait',jobId:args.requestKey,waitMs:limit}});
       last = send(running.nextAction.tool,running.nextAction.arguments);
       await flush();
+      remaining -= limit;
     }
-    t.mock.timers.tick(10000);
+    t.mock.timers.tick(remaining);
     await flush();
     assert.ok(!replies.has(last));
     release.resolve();
     await flush();
     assert.equal(result(last).status,'done');
     assert.equal(result(last).result.answer,'complete');
-    assert.equal(result(last).elapsedMs,350000);
+    assert.ok(!('hostGuidance' in result(last)));
+    assert.equal(result(last).elapsedMs,489000);
     assert.equal(requests.length,1);
 
     release = Promise.withResolvers<void>();
@@ -313,13 +316,16 @@ test('inline async waits use one job across RPC boundaries and return early on c
     t.mock.timers.tick(100);
     await flush();
     assert.equal(result(bounded).status,'running');
+    assert.match(result(bounded).hostGuidance,/Follow nextAction directly.*RPC limits.*No routine progress probes or duplicate work/);
+    assert.equal(result(bounded).nextAction.arguments.action,'wait');
     const pending = send(name,next);
     await flush();
     input.write(JSON.stringify({jsonrpc:'2.0',method:'notifications/cancelled',params:{requestId:pending}})+'\n');
     await flush();
     assert.equal(result(pending).status,'running');
+    assert.equal(result(pending).hostGuidance,result(bounded).hostGuidance);
     assert.equal(requests[1].signal.aborted,false);
-    const resumed = send(name,{...next,initialWaitMs:170000});
+    const resumed = send(name,{...next,initialWaitMs:limit});
     await flush();
     release.resolve();
     await flush();
@@ -355,7 +361,7 @@ test('MCP async jobs support bounded wait, non-destructive wait cancel, job canc
   assert.equal(consent.result.isError, true);
   assert.equal(JSON.parse(consent.result.content[0].text).status, 'write_consent_required');
 
-  // Start async job -> immediate running handle with 600s default timeout
+  // Start async job -> immediate running handle with the default timeout
   send(3, 'tools/call', {name: 'ask_codex', arguments: {requestKey:randomUUID(),conversationId:convId,input: 'job-one', mode: 'analyze', async: true, initialWaitMs:0}});
   const started = JSON.parse((await read()).result.content[0].text);
   assert.equal(started.status, 'running');
@@ -433,7 +439,7 @@ test('Codex MCP surface supports symmetric ask_agy async jobs via agy_job', asyn
   const started = JSON.parse((await read()).result.content[0].text);
   assert.equal(started.status, 'running');
   assert.equal(started.provider, 'agy');
-  assert.deepEqual(started.nextAction,{tool:'agy_job',arguments:{action:'join',jobId:started.jobId}});
+  assert.deepEqual(started.nextAction,{tool:'agy_job',arguments:{action:'wait',jobId:started.jobId,waitMs:290000}});
   send(2, 'tools/call', {name: 'agy_job', arguments: {action: 'join', jobId: started.jobId}});
   const done = JSON.parse((await read()).result.content[0].text);
   assert.equal(done.status, 'done');
