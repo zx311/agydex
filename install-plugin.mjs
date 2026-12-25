@@ -37,7 +37,8 @@ const mcpConfig = JSON.stringify({
     codex: {
       command: resolvedNodeExe(),
       args: ['--experimental-strip-types', mcpEntry],
-      disabled: false
+      disabled: false,
+      timeoutSeconds: 600
     }
   }
 }, null, 2) + '\n';
@@ -82,7 +83,7 @@ async function ensureDirectories(parent, parts, create) {
 async function writePluginFile(file, content) {
   const temporary = file + '.' + randomUUID() + '.tmp';
   try {
-    await fs.writeFile(temporary, content, {flag: 'wx', encoding: 'utf8'});
+    await fs.writeFile(temporary, content, {flag: 'wx', encoding: 'utf8', mode: 0o600});
     await fs.rename(temporary, file);
   } finally {
     await fs.rm(temporary, {force: true});

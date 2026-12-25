@@ -8,7 +8,7 @@ import {PassThrough} from 'node:stream';
 import {createInterface} from 'node:readline';
 import {acceptsReader,createAgyAdapter,parseAgy,policy} from '../src/adapters/agy.ts';
 import {AgyAcpAdapter, AcpTransport} from '../src/adapters/agy-acp.ts';
-import {selectAgyAdapter} from '../src/adapters/select.ts';
+import {closeServers, selectAgyAdapter} from '../src/adapters/select.ts';
 import {fileURLToPath} from 'node:url';
 import {AGY_REQUIRED_FLAGS,clearCompatCache} from '../src/compat.ts';
 import {delegate,session,validateAgy} from '../src/bridge.ts';
@@ -487,4 +487,99 @@ test('reverse discovery accepts an explicit native agy executable; recursion che
   const code = 'import {delegate} from '+JSON.stringify(url)+';console.log((await delegate({},undefined,{},"agy")).status)';
   const result = await run(process.execPath,['--experimental-strip-types','--input-type=module','-e',code],'',tmp,childEnv('antigravity>codex'),6000);
   assert.equal(result.stdout.trim(),'recursive_call');
+});
+
+test('agy print and acp pass --no-server when supported and serialize concurrent cross-project/cross-mode ACP turns', async t => {
+  const base = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'agy-noserver-concurrent-')));
+  t.after(() => fs.rm(base, {recursive: true, force: true}));
+  const projA = path.join(base, 'proj-a');
+  const projB = path.join(base, 'proj-b');
+  const state = path.join(base, 'state');
+  await fs.mkdir(projA);
+  await fs.mkdir(projB);
+  await fs.writeFile(path.join(projA, 'a.ts'), 'export const a = 1;\n');
+  await fs.writeFile(path.join(projB, 'b.ts'), 'export const b = 2;\n');
+
+  // 1. Print adapter emits --no-server when CLI --help advertises it.
+  let printArgs: string[] = [];
+  const printAdapter = createAgyAdapter('test-agy-164', state, async (_exe, args, _input, cwd, _env, _timeout, _signal, check) => {
+    if (args[0] === '--version') return {stdout: '1.6.4\n', stderr: '', exitCode: 0, reason: ''};
+    if (args[0] === '--help') return {stdout: AGY_REQUIRED_FLAGS.join(' ') + ' --no-server --disable-slash-commands', stderr: '', exitCode: 0, reason: ''};
+    printArgs = args;
+    const id = randomUUID();
+    assert.equal(check(JSON.stringify({event: 'init', conversation_id: id, init: {cwd, agent: reader, permission_mode: 'request-review'}})), true);
+    return stream({...envelope(), conversation_id: id});
+  });
+  const printRes = await delegate({projectDir: projA, paths: ['a.ts'], input: 'inspect', conversationId: randomUUID()}, undefined, {state, adapter: printAdapter, config: {}}, 'agy');
+  assert.equal(printRes.status, 'ok');
+  assert.ok(printArgs.includes('--no-server'));
+
+  // 2. ACP adapter emits --no-server before acp when supported and isolates concurrent cross-project/cross-mode turns.
+  const fixtureScript = fileURLToPath(new URL('./fixtures/agy-acp.cjs', import.meta.url));
+  const acpConnectArgs: string[][] = [];
+  const acp = new AgyAcpAdapter(process.execPath, {
+    idleMs: 250,
+    probe: async (_, args) => ({
+      exitCode: 0, reason: '', stderr: '',
+      stdout: args.length === 1 ? '--settings --no-server' : '--stdio --sandbox --include-default-customizations'
+    }),
+    connect: (exe, args, dir, env) => {
+      acpConnectArgs.push(args);
+      return new AcpTransport(exe, [fixtureScript], dir, env);
+    }
+  });
+  t.after(() => acp.close());
+  const acpRt = {state, adapter: acp, config: {agyAdapter: 'acp' as const}};
+  const [validA, outsideB] = await Promise.all([
+    delegate({projectDir: projA, conversationId: randomUUID(), input: 'TRY_VALID_WRITE', mode: 'implement', allowWrite: true, writeTarget: 'workspace'}, undefined, acpRt, 'agy'),
+    delegate({projectDir: projB, conversationId: randomUUID(), input: 'TRY_OUTSIDE_WRITE', mode: 'implement', allowWrite: true, writeTarget: 'workspace'}, undefined, acpRt, 'agy')
+  ]);
+  assert.equal(validA.status, 'ok');
+  assert.match(validA.answer, /approved=true/);
+  assert.equal(outsideB.status, 'partial');
+  assert.equal(outsideB.guardDenied, true);
+  assert.match(outsideB.answer, /approved=false/);
+  assert.ok(acpConnectArgs[0].includes('--no-server'));
+  assert.ok(acpConnectArgs[0].indexOf('--no-server') < acpConnectArgs[0].indexOf('acp'));
+
+  // Force the interleaving that previously left the wrong policy installed.
+  const read = {input:'read', mode:'analyze' as const, projectDir:projB};
+  const edit = {input:'edit', mode:'implement' as const, allowWrite:true, projectDir:projA};
+  const deadline = Date.now() + 8000;
+  await Promise.all([acp.prepare(projB,deadline,undefined,read), acp.prepare(projA,deadline,undefined,edit)]);
+  const [denied, permitted] = await Promise.all([
+    acp.execute(read,projB,'TRY_VALID_WRITE',deadline),
+    acp.execute(edit,projA,'TRY_VALID_WRITE',deadline)
+  ]);
+  assert.match(denied.answer!, /mode=plan;.*approved=false/);
+  assert.match(permitted.answer!, /mode=accept-edits;.*approved=true/);
+  await assert.rejects(acp.execute({...edit,allowWrite:false},projA,'TRY_VALID_WRITE',deadline),/write_consent_required/);
+
+  // 3. Pooled selectAgyAdapter isolates concurrent different-mode ACP leases (never closes live peer) and reuses idle instance per settings.
+  const fakeExe = path.join(base, 'agy.exe');
+  await fs.writeFile(fakeExe, 'mock');
+  const createdAcp: AgyAcpAdapter[] = [];
+  const createAcp = () => {
+    const inst = new AgyAcpAdapter(process.execPath, {
+      idleMs: 250,
+      probe: async (_, args) => ({exitCode: 0, reason: '', stderr: '', stdout: args.length === 1 ? '--settings --no-server' : '--stdio --sandbox --include-default-customizations'}),
+      connect: (exe, _args, dir, env) => new AcpTransport(exe, [fixtureScript], dir, env)
+    });
+    createdAcp.push(inst);
+    return inst;
+  };
+  const roLease = await selectAgyAdapter({agyAdapter: 'acp'}, fakeExe, state, projA, Date.now() + 8000, undefined, {createAcp}, {input: 'r', projectDir: projA, mode: 'analyze'});
+  const editLease = await selectAgyAdapter({agyAdapter: 'acp'}, fakeExe, state, projB, Date.now() + 8000, undefined, {createAcp}, {input: 'e', projectDir: projB, mode: 'implement'});
+  assert.notEqual(roLease.adapter, editLease.adapter);
+  assert.equal((roLease.adapter as AgyAcpAdapter).isDead(), false);
+  assert.equal((editLease.adapter as AgyAcpAdapter).isDead(), false);
+  await roLease.release?.();
+  const roReused = await selectAgyAdapter({agyAdapter: 'acp'}, fakeExe, state, projA, Date.now() + 8000, undefined, {createAcp}, {input: 'r2', projectDir: projA, mode: 'analyze'});
+  assert.equal(roReused.adapter, roLease.adapter);
+  assert.equal(createdAcp.length, 2);
+  await closeServers();
+  assert.equal((roReused.adapter as AgyAcpAdapter).isDead(), true);
+  assert.equal((editLease.adapter as AgyAcpAdapter).isDead(), true);
+  await roReused.release?.();
+  await editLease.release?.();
 });

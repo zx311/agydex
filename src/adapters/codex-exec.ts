@@ -14,6 +14,9 @@ export function invocation(r: ExecRequest, workspace: string, prompt: string, fl
   args.push('--output-schema',fileURLToPath(new URL('./outcome.json',import.meta.url)));
   args.push('-c',write?'windows.sandbox="elevated"':'windows.sandbox="unelevated"');
   if (flags?.noReadMemories && !r.sessionId) args.push('--no-read-memories');
+  if (flags?.noSubagents && !r.sessionId) args.push('--no-subagents');
+  if (flags?.webSearch) args.push('--web-search','disabled');
+  else args.push('-c','web_search="disabled"');
   if (r.effort) {
     if (flags?.effort) args.push('--effort',r.effort);
     else args.push('-c','model_reasoning_effort='+JSON.stringify(r.effort));
@@ -83,7 +86,7 @@ function partial(stdout: string) {
   return {sessionId, commands};
 }
 export function parse(result) {
-  let sessionId, tokenUsage, answer='', complete=false, error='', commands=[];
+  let sessionId, tokenUsage, answer='', complete=false, error='', failed='', commands=[];
   for (const line of result.stdout.split(/\r?\n/).filter(Boolean)) {
     let e;
     try { e = JSON.parse(line); } catch { if (result.reason || result.exitCode) continue; throw Error(); }
@@ -91,6 +94,7 @@ export function parse(result) {
     if(e.type==='thread.started') sessionId=e.thread_id;
     if(e.type==='turn.completed') {
       complete=true;
+      if (answer && !result.exitCode) error='';
       if (e.usage) tokenUsage={total:{
         inputTokens:e.usage.input_tokens,
         cachedInputTokens:e.usage.cached_input_tokens,
@@ -98,11 +102,18 @@ export function parse(result) {
         ...(e.usage.reasoning_output_tokens !== undefined ? {reasoningOutputTokens:e.usage.reasoning_output_tokens} : {})
       }};
     }
-    if(e.type==='turn.failed') error=e.error?.message || 'turn failed';
+    if(e.type==='turn.failed') failed=e.error?.message || 'turn failed';
+    if(e.type==='error' && e.severity!=='warning') {
+      error=e.error?.message || e.message || error || 'cli error';
+      if (e.severity==='fatal') failed ||= error;
+    }
     if(e.type==='item.completed' && e.item?.type==='agent_message') answer=e.item.text;
     if(e.type==='item.completed' && e.item?.type==='command_execution') commands.push({exitCode:e.item.exit_code,status:e.item.status});
   }
-  const status=result.reason || (result.exitCode || error ? failure(error || result.stderr) : complete && answer ? 'ok':'protocol_error');
+  // A stream retry can emit error before a successful turn.completed.
+  // Explicit turn failures and nonzero process exits remain authoritative.
+  const terminalError = failed || error;
+  const status=result.reason || (result.exitCode || terminalError ? failure(terminalError || result.stderr) : complete && answer ? 'ok':'protocol_error');
   if(status!=='ok') return {status,...(tokenUsage ? {tokenUsage} : {}),...(sessionId?{sessionId}:{}),...(answer?{answer}:{}),commands};
   try {
     const body=JSON.parse(answer);

@@ -1,3 +1,4 @@
+import {acceptsTasks, MODERN_VERSION, NativeWaits, TASK_EXTENSION} from './src/mcp-tasks.ts';
 import {readFileSync} from 'node:fs';
 import {createInterface} from 'node:readline';
 import {fileURLToPath, pathToFileURL} from 'node:url';
@@ -33,7 +34,7 @@ const hostGuidance = [
   `Check completeness and ambiguity before sending. Scale detail to complexity for first-pass accuracy. Budget 3000 Unicode code points (max ${MAX_DELEGATION_INPUT_CHARS}). Remove only redundancy before staging. No cumulative cap. Send deltas only with valid same-child context, restoring missing, uncertain or stale details.`,
   'Use fewest safe steps. Stage independent deliverables separately. Split cohesive work only if still over limit or unsafe in one step. Avoid bundling large rewrites.',
   'Reuse verified deliverables without needless rewriting. For one step report once. For multiple steps post a plan, delegate serially, report results and verification or blockers in 1-2 chat sentences before each next step, then close with key outcomes, checks and gaps only.',
-  'For long jobs with a matching job tool use async and omit initialWaitMs by default. While running follow nextAction, looping in one host tool call when supported. Under an RPC deadline use the longest safe bounded wait. Resume pending calls after a host yield. Set the outer yield long enough for the step when possible. On RPC timeout wait on the original requestKey as jobId without redispatch. Avoid duplicate edits and early acceptance work. Skip routine status, transcript, file and dashboard probes. Inspect on request, lost replies or concrete trouble. On done check result.status without polling again.',
+  'For long jobs with a matching job tool use async and omit initialWaitMs by default. While running follow nextAction, looping in one host tool call when supported. Under an RPC deadline use the longest safe bounded wait. Resume pending calls after a host yield. Set the outer yield long enough for the step when possible. On RPC timeout wait on the original requestKey as jobId with the original conversationId without redispatch. Avoid duplicate edits and early acceptance work. Skip routine status, transcript, file and dashboard probes. Inspect on request, lost replies or concrete trouble. On done check result.status without polling again.',
   'Use returned progress directly to advance planned steps. Skip routine per-step audits, logs, retests and fixes; avoid re-reading confirmed context or full-file code reviews between steps, and defer host-only tests and lint to final verification unless a later step depends on them. Address explicit failures, blockers, serious errors, hard constraint violations or safety risks immediately, inspecting only the affected slice. Pause affected steps only.',
   'At completion verify combined results against original requirements using existing evidence, git diff or quiet lint as applicable. Batch remaining fixes and verify them.',
   'Respect authorization, read-only scope and independent review. Report blockers. On terminal quota take over per returned hostGuidance.'
@@ -46,16 +47,18 @@ const dashboardGuidance = (mode: AutoOpenDashboard) => mode === 'off'
     : `For dashboard.url or open_dashboard url, share the loopback link. Only on request open in the built-in side-panel browser (reuse 127.0.0.1 tab at pathname ${dashboardPath}).`;
 const initialWaitMs = (limit:number) => ({type:'integer',minimum:0,maximum:limit,
   description:`Omit by default. Override only for early return or RPC limits. Async first wait only, 0 for immediate return or ${MIN_JOB_WAIT_MS}-${limit} ms.`});
-const asyncOption = (limit:number) => ({type:'boolean',description:`Background (${ASYNC_DEFAULT_TIMEOUT_MS / 1000}s default). Wait up to ${limit / 1000}s inline. Use done.result or follow running.nextAction.`});
+const asyncOption = (limit:number) => ({type:'boolean',description:`Background (${ASYNC_DEFAULT_TIMEOUT_MS / 1000}s default). Use native waits when negotiated, otherwise wait up to ${limit / 1000}s inline. Use done.result or follow running.nextAction.`});
 const jobSchema = (limit:number) => ({
   type:'object',additionalProperties:false,required:['action'],properties:{
     action:{type:'string',enum:['status','wait','join','cancel','list']},
     jobId:{type:'string',description:'Job UUID from an async delegation call.'},
+    conversationId:{type:'string',format:'uuid',description:'Pass the original conversation UUID for status/wait/join/cancel of owned jobs. Optional filter on list (metadata only).'},
     waitMs:{type:'integer',minimum:MIN_JOB_WAIT_MS,maximum:limit,description:`Bounded wait ms for action=wait (default/max ${limit}).`}
   }
 });
 const codexWait = jobWaitLimit('codex');
 const agyWait = jobWaitLimit('agy');
+const timeoutSchema = {type:'integer',minimum:100,maximum:3600000};
 const reviewModes = ['ask','analyze','plan','review'];
 const dashboardTool = {
   name:'open_dashboard',
@@ -80,7 +83,7 @@ const reviewCodexTool = {
     input,mode:{type:'string',enum:reviewModes},
     newSession:{type:'boolean',description:'New child only on explicit user request.'},
     ephemeral:{type:'boolean',description:'Unbound one-off only on explicit user request.'},async:asyncOption(codexWait),initialWaitMs:initialWaitMs(codexWait),
-    model:{type:'string'},effort:{type:'string'},
+    model:{type:'string'},effort:{type:'string'},timeoutMs:timeoutSchema,
     requestKey,conversationId,projectDir,reviewBase,reviewContext,paths
   }}
 };
@@ -95,7 +98,7 @@ function buildToolList(readOnly = false) {
     fork:{type:'boolean',description:'Fork existing read-only binding for this conversationId in app-server.'},
     maxCommands:{type:'integer',minimum:1,maximum:1000,description:'App-server command limit.'},
     model:{type:'string'},effort:{type:'string'},
-    timeoutMs:{type:'integer',minimum:100,maximum:3600000}
+    timeoutMs:timeoutSchema
   };
   if (!readOnly) {
     askProperties.allowWrite = {type:'boolean'};
@@ -120,7 +123,7 @@ function buildReverseTools(readOnly = false) {
     ephemeral:{type:'boolean',description:'Unbound one-off only on explicit user request.'},
     async:asyncOption(agyWait),initialWaitMs:initialWaitMs(agyWait),
     model:{type:'string'},effort:{type:'string'},
-    timeoutMs:{type:'integer',minimum:100,maximum:3600000}
+    timeoutMs:timeoutSchema
   };
   if (!readOnly) {
     askProperties.allowWrite = {type:'boolean'};
@@ -148,12 +151,19 @@ export function serve(input = process.stdin, output = process.stdout, ask = dele
   const provider = reverse ? 'agy' : 'codex';
   const tools = reverse ? (readOnly ? buildReverseTools(true) : reverseTools) : (readOnly ? buildToolList(true) : toolList);
   const waitLimit = jobWaitLimit(provider);
-  const runningReceipt = result => ({...result,hostGuidance:runningGuidance,nextAction:{tool:provider+'_job',arguments:
-    {action:'wait',jobId:result.jobId,waitMs:waitLimit}}});
+  const runningReceipt = (result, conversationId?: string) => ({...result,hostGuidance:runningGuidance,nextAction:{tool:provider+'_job',arguments:
+    {action:'wait',jobId:result.jobId,waitMs:waitLimit,...(conversationId ? {conversationId} : {})}}});
   const active = new Map<string | number,AbortController>();
   const jobs = new JobManager(receiptState);
+  const waits = new NativeWaits();
+  const serverInfo = {name:'agydex',version:bridgeVersion};
+  const instructions = () => [hostGuidance, ...(reverse ? [] : [stagedReview]), dashboardGuidance(resolveAutoDashboard())].join(' ');
   let dashboard: Promise<DashboardHandle> | undefined;
-  let dashboardOffered = false;
+  const dashboardOffered = new Set<string>();
+  const rememberDashboardOffer = (key: string) => {
+    if (dashboardOffered.size >= 256) dashboardOffered.delete(dashboardOffered.values().next().value!);
+    dashboardOffered.add(key);
+  };
   let closed = false;
   const resolveAutoDashboard = (): AutoOpenDashboard => {
     if (options.autoOpenDashboard) return options.autoOpenDashboard;
@@ -186,21 +196,52 @@ export function serve(input = process.stdin, output = process.stdout, ask = dele
     if (typeof id !== 'string' && typeof id !== 'number') {
       send({id:null,error:{code:-32600,message:'Invalid request ID'}}); return;
     }
-    const reply = result => send({id,result});
+    const meta = params?._meta;
+    const version = meta?.['io.modelcontextprotocol/protocolVersion'];
+    const modern = version === MODERN_VERSION || method === 'server/discover';
+    const reply = result => send({id,result:modern ? {
+      resultType:'complete', _meta:{'io.modelcontextprotocol/serverInfo':serverInfo}, ...result
+    } : result});
     const error = (code,message,data = undefined) => send({id,error:{code,message,data}});
     if (active.has(id)) return error(-32600,'Duplicate request ID');
+    if (version !== undefined && version !== MODERN_VERSION && !versions.includes(version))
+      return error(-32022,'Unsupported protocol version',{supported:[MODERN_VERSION,...versions],requested:version});
     switch (method) {
-      case 'initialize': {
-        const dashMode = resolveAutoDashboard();
+      case 'server/discover':
+        return reply({
+          supportedVersions:[MODERN_VERSION,...versions], ttlMs:0, cacheScope:'private',
+          capabilities:{tools:{},extensions:{[TASK_EXTENSION]:{}}},
+          instructions:instructions() + ' Native tasks track async waits only. To stop execution use ' +
+            provider + '_job cancel with the original requestKey as jobId and original conversationId.'
+        });
+      case 'initialize':
         return reply({
           protocolVersion:versions.includes(params?.protocolVersion) ? params.protocolVersion : versions[0],
-          capabilities:{tools:{}},serverInfo:{name:'agydex',version:bridgeVersion},
-          instructions:[hostGuidance, ...(reverse ? [] : [stagedReview]), dashboardGuidance(dashMode)].join(' ')
+          capabilities:{tools:{}},serverInfo,instructions:instructions()
         });
-      }
       case 'ping': return reply({});
-      case 'tools/list': return reply({tools});
+      case 'tools/list': return reply({tools,...(modern ? {ttlMs:0,cacheScope:'private'} : {})});
+      case 'tasks/get':
+      case 'tasks/update':
+      case 'tasks/cancel': {
+        if (!modern || process.env.AGENT_BRIDGE_CHAIN) return error(-32601,'Method not found');
+        const taskId = params?.taskId;
+        if (typeof taskId !== 'string' || !taskId) return error(-32602,'invalid_task_id');
+        const snapshot = waits.get(taskId);
+        if (!snapshot) return error(-32602,'task_not_found');
+        if (method === 'tasks/get') return reply(snapshot);
+        if (method === 'tasks/update') {
+          const responses = params.inputResponses;
+          if (!responses || typeof responses !== 'object' || Array.isArray(responses))
+            return error(-32602,'invalid_input_responses');
+          // No interactive input is requested. Ignore stale responses per SEP-2663.
+          return reply({});
+        }
+        waits.cancel(taskId);
+        return reply({});
+      }
       case 'tools/call': {
+        if (params?.task !== undefined) return error(-32601,'Legacy task augmentation is not supported');
         if (process.env.AGENT_BRIDGE_CHAIN) {
           return reply({isError:true,content:[{type:'text',text:JSON.stringify({status:'recursive_call'})}]});
         }
@@ -224,7 +265,7 @@ export function serve(input = process.stdin, output = process.stdout, ask = dele
           active.set(id, controller);
           try {
             const result = await jobs.handle(jobReq, provider, controller.signal);
-            return reply({isError:result.status === 'job_not_found',content:[{type:'text',text:JSON.stringify(result.status === 'running' ? runningReceipt(result) : result)}]});
+            return reply({isError:result.status === 'job_not_found',content:[{type:'text',text:JSON.stringify(result.status === 'running' ? runningReceipt(result, jobReq.conversationId) : result)}]});
           } catch { return error(-32603,'Local bridge failed'); }
           finally { active.delete(id); }
         }
@@ -234,7 +275,7 @@ export function serve(input = process.stdin, output = process.stdout, ask = dele
         let firstWait: number | undefined;
         if (review) {
           if (!args || typeof args !== 'object' || Array.isArray(args) ||
-              Object.keys(args).some(key => !['input','mode','projectDir','paths','reviewBase','reviewContext','conversationId','newSession','ephemeral','async','initialWaitMs','model','effort','requestKey'].includes(key)) ||
+              Object.keys(args).some(key => !['input','mode','projectDir','paths','reviewBase','reviewContext','conversationId','newSession','ephemeral','async','initialWaitMs','timeoutMs','model','effort','requestKey'].includes(key)) ||
               !reviewModes.includes(args.mode ?? 'review')) return error(-32602,'Read-only review arguments required');
           args = {...args,mode:args.mode ?? 'review'};
         }
@@ -287,30 +328,44 @@ export function serve(input = process.stdin, output = process.stdout, ask = dele
               async signal => {
                 const result = await ask({...args,timeoutMs},signal,{waitForLock:runAsync},provider);
                 return result.status === 'quota' ? {...result,hostGuidance:takeover} : result;
-              },key,JSON.stringify([params.name,Object.keys(args).sort().map(k=>[k,args[k]])]));
+              },key,JSON.stringify([params.name,Object.keys(args).sort().map(k=>[k,args[k]])]),args.conversationId);
             const accepted = 'accepted' in started;
-            const dashMode = accepted && args.projectDir && !dashboardOffered ? resolveAutoDashboard() : 'off';
+            const dashKey = args.conversationId ?? '__ephemeral__';
+            const dashMode = accepted && args.projectDir && !dashboardOffered.has(dashKey) ? resolveAutoDashboard() : 'off';
             const projectDashboard = accepted && args.projectDir && dashMode !== 'off' ? ensureDashboard().catch(() => undefined) : undefined;
-            let result: any = started;
-            if (accepted) {
-              const {accepted: _, ...receipt} = started;
-              result = receipt;
-            }
-            if (started.status === 'running' && firstWait !== 0) {
-              const jobId = started.jobId;
-              result = await jobs.handle(firstWait === undefined ? {action:'join',jobId} :
-                {action:'wait',jobId,waitMs:firstWait},provider,controller.signal);
-            }
-            if (!runAsync && result.status === 'done') result = {...result.result,jobId:result.jobId};
-            if (result.status === 'running') result = runningReceipt(result);
-            if (projectDashboard && !dashboardOffered && !controller.signal.aborted && (result.status === 'running' || result.status === 'ok' || (result.status === 'done' && result.result?.status === 'ok'))) {
-              const handle = await projectDashboard;
-              if (handle && !closed && !dashboardOffered && !controller.signal.aborted) {
-                dashboardOffered = true;
-                result = {...result,dashboard:{url:handle.issueLaunchUrl(),mode:dashMode}};
+            const collect = async (signal: AbortSignal, waitMs?: number) => {
+              let result: any = started;
+              if (accepted) {
+                const {accepted: _, ...receipt} = started;
+                result = receipt;
               }
+              if (started.status === 'running' && waitMs !== 0) {
+                const job = {jobId: started.jobId, conversationId: args.conversationId};
+                result = await jobs.handle(waitMs === undefined ? {action:'join',...job} :
+                  {action:'wait',...job,waitMs},provider,signal);
+              }
+              if (!runAsync && result.status === 'done') result = {...result.result,jobId:result.jobId};
+              if (result.status === 'running') result = runningReceipt(result, args.conversationId);
+              if (projectDashboard && !dashboardOffered.has(dashKey) && !signal.aborted && (result.status === 'running' || result.status === 'ok' || (result.status === 'done' && result.result?.status === 'ok'))) {
+                const handle = await projectDashboard;
+                if (handle && !closed && !dashboardOffered.has(dashKey) && !signal.aborted) {
+                  rememberDashboardOffer(dashKey);
+                  result = {...result,dashboard:{url:handle.issueLaunchUrl(),mode:dashMode}};
+                }
+              }
+              return {isError:!['running','done','ok'].includes(result.status),content:[{type:'text',text:JSON.stringify(result)}]};
+            };
+            // Only default async waits are eligible. Explicit first-wait budgets,
+            // sync calls and existing receipts retain their original semantics.
+            if (runAsync && started.status === 'running' && acceptsTasks(meta) &&
+                !Object.hasOwn(params.arguments,'initialWaitMs')) {
+              // A native working response cannot carry the one-use dashboard URL.
+              // Bound only the first project wait; later waits can run to completion.
+              const linkWait = projectDashboard ? (dashMode === 'browser' ? 0 : waitLimit) : undefined;
+              const task = waits.start(started.timeoutMs, signal => collect(signal, linkWait));
+              if (task) return reply(task);
             }
-            return reply({isError:!['running','done','ok'].includes(result.status),content:[{type:'text',text:JSON.stringify(result)}]});
+            return reply(await collect(controller.signal, firstWait));
           }
           const result = await manage(args,{},provider);
           return reply({isError:result.status !== 'ok',content:[{type:'text',text:JSON.stringify(result)}]});
@@ -325,6 +380,7 @@ export function serve(input = process.stdin, output = process.stdout, ask = dele
   lines.on('close',() => {
     closed = true;
     for (const controller of active.values()) controller.abort();
+    waits.close();
     jobs.abortAll();
     void closeServers();
     void dashboard?.then(handle => handle.close()).catch(() => {});

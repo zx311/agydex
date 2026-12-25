@@ -2150,4 +2150,80 @@ test('dashboard one-click update applies signed managed release while host lease
   }
 });
 
+test('extended compat probes, AGY <1.6.2 ACP advisory, plugin timeoutSeconds, and Gemini Helium 512k estimation', async t => {
+  const base = await fs.mkdtemp(path.join(os.tmpdir(), 'bridge-compat-ext-'));
+  t.after(() => { clearCompatCache(); return fs.rm(base, {recursive: true, force: true}); });
+  const state = path.join(base, 'state');
+  const codexExe = path.join(base, 'codex.exe');
+  const agyExe = path.join(base, 'agy.exe');
+  await fs.writeFile(codexExe, 'mock');
+  await fs.writeFile(agyExe, 'mock');
+
+  const codexCompat = await verifyCodexCompat(codexExe, base, Date.now() + 5000, state, undefined, async (_exe, args) => ({
+    exitCode: 0, reason: '', stderr: '',
+    stdout: args[0] === '--version' ? 'codex-cli 0.180.0\n'
+      : args[0] === 'login' ? 'Logged in using ChatGPT\n'
+      : args[0] === 'exec' ? `${CODEX_REQUIRED_FLAGS.join(' ')} --effort --no-read-memories --no-subagents --web-search\nCommands:\n  fork  Fork a session\n`
+      : '--stdio --forced-login-method <METHOD>'
+  }), true);
+  assert.equal(codexCompat.capabilities.execNoSubagents, true);
+  assert.equal(codexCompat.capabilities.execWebSearch, true);
+  assert.equal(codexCompat.capabilities.execFork, true);
+  assert.equal(codexCompat.capabilities.appServerForcedLoginMethod, true);
+  assert.ok(codexCompat.advisories?.includes('codex_app_server_home_recommended'));
+
+  let agyVer = '1.6.1';
+  const agyProbe = async (_exe: string, args: string[]) => ({
+    exitCode: 0, reason: '', stderr: '',
+    stdout: args[0] === '--version' ? agyVer + '\n'
+      : args[0] === '--help' ? `${AGY_REQUIRED_FLAGS.join(' ')} --disable-slash-commands --no-server\nAvailable subcommands:\n  acp  Start ACP\n`
+      : '--stdio --sandbox --include-default-customizations --process-per-session'
+  });
+  const oldAgy = await verifyAgyCompat(agyExe, base, Date.now() + 5000, state, undefined, agyProbe, true, false, true);
+  assert.equal(oldAgy.capabilities.noServer, true);
+  assert.equal(oldAgy.capabilities.acpStdio, true);
+  assert.equal(oldAgy.capabilities.acpSandbox, true);
+  assert.equal(oldAgy.capabilities.acpNoDefaultCustomizations, true);
+  assert.equal(oldAgy.capabilities.acpProcessPerSession, true);
+  assert.deepEqual(oldAgy.advisories, ['agy_acp_upgrade_recommended']);
+
+  agyVer = '1.6.4';
+  const newAgy = await verifyAgyCompat(agyExe, base, Date.now() + 5000, state, undefined, agyProbe, true, false, true);
+  assert.equal(newAgy.advisories, undefined);
+
+  // inspectPluginStatus reports configured timeoutSeconds when present.
+  const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+  const pluginDir = path.join(base, '.gemini', 'config', 'plugins', 'agydex');
+  await fs.mkdir(path.join(pluginDir, 'agents'), {recursive: true});
+  await fs.writeFile(path.join(pluginDir, 'plugin.json'), '{"name":"agydex"}\n');
+  await fs.writeFile(path.join(pluginDir, 'agents', 'sub-codex.md'), await fs.readFile(path.join(repoRoot, '.agents', 'agents', 'sub-codex.md'), 'utf8'));
+  await fs.writeFile(path.join(pluginDir, 'mcp_config.json'), JSON.stringify({
+    mcpServers: {codex: {command: resolvedNodeExe(), args: ['--experimental-strip-types', path.join(repoRoot, 'antigravity-mcp.ts')], timeoutSeconds: 600}}
+  }));
+  const plugStatus = await inspectPluginStatus(repoRoot, base);
+  assert.equal(plugStatus.status, 'installed');
+  assert.equal(plugStatus.timeoutSeconds, 600);
+
+  // Gemini Helium dynamic discovery & 512K context window estimation in transcripts.ts.
+  const discovered = await discoverModels({
+    codexHomeDirs: [],
+    runAgyModels: async () => 'Fetching available models...\ngemini-helium-xhigh\tGemini Helium (XHigh)\ngemini-helium-low\tGemini Helium (Low)\n'
+  });
+  assert.deepEqual(discovered.agy.models.map(m => m.id), ['gemini-helium-xhigh', 'gemini-helium-low']);
+  const agyBrain = path.join(base, 'agy-brain');
+  const sid = randomUUID();
+  const logDir = path.join(agyBrain, sid, '.system_generated', 'logs');
+  await fs.mkdir(logDir, {recursive: true});
+  await fs.writeFile(path.join(logDir, 'transcript.jsonl'), [
+    JSON.stringify({type: 'USER_INPUT', content: 'Act as one external agent.\n\nMode: ask\n\nHost request (5 UTF-16 units):\nhello'}),
+    JSON.stringify({type: 'PLANNER_RESPONSE', model: 'gemini-helium-xhigh', response: JSON.stringify({taskStatus: 'completed', answer: 'hi', testsRun: [], untested: []}), input_tokens: 1000, cache_read_tokens: 500, output_tokens: 100})
+  ].join('\n') + '\n');
+  const detail = await readTranscript('agy', sid, {roots: {agyCliBrainDir: agyBrain, state}});
+  assert.ok(detail);
+  assert.equal(detail.model, 'gemini-helium-xhigh');
+  assert.equal(detail.effort, 'xhigh');
+  assert.equal(detail.usage?.contextWindow, 512_000);
+  assert.equal(detail.usage?.contextWindowEstimated, true);
+});
+
 

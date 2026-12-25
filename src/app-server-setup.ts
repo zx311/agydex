@@ -1,3 +1,4 @@
+import {appOptions} from './cli-capabilities.ts';
 import path from 'node:path';
 import os from 'node:os';
 import {spawn} from 'node:child_process';
@@ -54,10 +55,10 @@ export async function authenticateAppServerHome(home: string, config: Config, op
     if (exitCode !== 0 || !(await loggedIn())) throw Error('chatgpt_login_required');
   }
 
-  if ((options.platform ?? process.platform) === 'win32') await setupWindowsSandbox(cli,home,env,options);
+  if ((options.platform ?? process.platform) === 'win32') await setupWindowsSandbox(cli,home,env,config,options);
 }
 
-async function setupWindowsSandbox(cli: string, home: string, env: NodeJS.ProcessEnv, options: SetupOptions) {
+async function setupWindowsSandbox(cli: string, home: string, env: NodeJS.ProcessEnv, config: Config, options: SetupOptions) {
   const {signal} = options;
   const readinessUnavailable = 'windows_sandbox_readiness_unavailable';
   let errorCode = readinessUnavailable;
@@ -65,9 +66,13 @@ async function setupWindowsSandbox(cli: string, home: string, env: NodeJS.Proces
   try {
     const help = await (options.invoke ?? run)(cli,['app-server','--help'],'',home,env,5000,signal);
     const helpText = help.stdout + '\n' + help.stderr;
-    if (help.reason || help.exitCode !== 0 || !/--stdio\b|stdio:\/\//.test(helpText)) throw Error(readinessUnavailable);
-    const args = ['app-server',...(/--stdio\b/.test(helpText) ? ['--stdio'] : ['--listen','stdio://']),
+    const flags = appOptions(helpText);
+    if (help.reason || help.exitCode !== 0 || !flags.available) throw Error(readinessUnavailable);
+    const args = ['app-server',...(flags.stdio ? ['--stdio'] : ['--listen','stdio://']),
       ...codexContextArgs,'-c','windows.sandbox="elevated"'];
+    if (config.codexAuthMode !== 'any' && flags.forcedLoginMethod) {
+      args.push('--forced-login-method','chatgpt');
+    }
     const {version} = JSON.parse(await readFile(new URL('../package.json',import.meta.url),'utf8'));
     const connect = options.connect ?? ((...args) => new AppTransport(...args));
     const transport = client = connect(cli,args,home,env);

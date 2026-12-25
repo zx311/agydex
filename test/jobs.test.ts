@@ -1,3 +1,5 @@
+import nodeFs from 'node:fs';
+import {syncBuiltinESMExports} from 'node:module';
 import * as fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -122,7 +124,7 @@ test('all delegation routes distinguish quota, recovery and explicit corrections
       const original = {input:'Review A and B',conversationId:randomUUID(),requestKey:randomUUID(),async};
       const submit = async args => {
         const receipt = await call(name,args);
-        return receipt.status === 'running' ? await call(reverse ? 'agy_job' : 'codex_job',{action:'join',jobId:receipt.jobId}) : receipt;
+        return receipt.status === 'running' ? await call(reverse ? 'agy_job' : 'codex_job',{action:'join',jobId:receipt.jobId,conversationId:args.conversationId}) : receipt;
       };
       const first = await submit(original);
       assert.equal((first.result ?? first).status,'ok');
@@ -145,11 +147,13 @@ test('validateJobRequest enforces action, UUID jobId, and bounded waitMs', () =>
   assert.equal(validateJobRequest({action:'wait',jobId:id,waitMs:290000},'agy').waitMs,290000);
   assert.throws(() => validateJobRequest({action:'wait',jobId:id,waitMs:290001},'agy'),/invalid_wait/);
   assert.deepEqual(validateJobRequest({action: 'list'}), {action: 'list'});
+  assert.deepEqual(validateJobRequest({action: 'list', conversationId: id.toUpperCase()}), {action: 'list', conversationId: id.toLowerCase()});
   assert.deepEqual(validateJobRequest({action: 'status', jobId: id}), {action: 'status', jobId: id});
+  assert.deepEqual(validateJobRequest({action: 'status', jobId: id, conversationId: id}), {action: 'status', jobId: id, conversationId: id});
   assert.deepEqual(validateJobRequest({action: 'wait', jobId: id, waitMs: 500}), {action: 'wait', jobId: id, waitMs: 500});
   assert.deepEqual(validateJobRequest({action: 'cancel', jobId: id}), {action: 'cancel', jobId: id});
   for (const bad of [
-    null, [], {}, {action: 'bogus'}, {action: 'list', jobId: id}, {action: 'status'},
+    null, [], {}, {action: 'bogus'}, {action: 'list', jobId: id}, {action: 'list', conversationId: 'not-a-uuid'}, {action: 'status'},
     {action: 'status', jobId: 'not-a-uuid'}, {action: 'status', jobId: id, waitMs: 500},
     {action: 'wait', jobId: id, waitMs: 50}, {action: 'wait', jobId: id, waitMs: 170001},
     {action: 'cancel', jobId: id, extra: 1}
@@ -291,7 +295,7 @@ test('inline async waits use one job across RPC boundaries and return early on c
       assert.equal(running.jobId,args.requestKey);
       assert.match(running.hostGuidance,/Follow nextAction directly/);
       assert.deepEqual(running.nextAction,{tool:reverse ? 'agy_job' : 'codex_job',
-        arguments:{action:'wait',jobId:args.requestKey,waitMs:limit}});
+        arguments:{action:'wait',jobId:args.requestKey,conversationId:args.conversationId,waitMs:limit}});
       last = send(running.nextAction.tool,running.nextAction.arguments);
       await flush();
       remaining -= limit;
@@ -366,17 +370,17 @@ test('MCP async jobs support bounded wait, non-destructive wait cancel, job canc
   const started = JSON.parse((await read()).result.content[0].text);
   assert.equal(started.status, 'running');
   assert.equal(started.timeoutMs, ASYNC_DEFAULT_TIMEOUT_MS);
-  assert.deepEqual(started.nextAction,{tool:'codex_job',arguments:{action:'wait',jobId:started.jobId,waitMs:170000}});
+  assert.deepEqual(started.nextAction,{tool:'codex_job',arguments:{action:'wait',jobId:started.jobId,conversationId:convId,waitMs:170000}});
   assert.equal(pending.get('job-one')?.req.timeoutMs, ASYNC_DEFAULT_TIMEOUT_MS);
   assert.equal('async' in pending.get('job-one')?.req, false);
 
   // Bounded wait expires without cancelling the job
-  send(4, 'tools/call', {name: 'codex_job', arguments: {action: 'wait', jobId: started.jobId, waitMs: 120}});
+  send(4, 'tools/call', {name: 'codex_job', arguments: {action: 'wait', conversationId: convId, jobId: started.jobId, waitMs: 120}});
   assert.equal(JSON.parse((await read()).result.content[0].text).status, 'running');
   assert.equal(pending.get('job-one')?.signal.aborted, false);
 
   // Cancelling a wait RPC call must NOT abort the background job
-  send(5, 'tools/call', {name: 'codex_job', arguments: {action: 'join', jobId: started.jobId}});
+  send(5, 'tools/call', {name: 'codex_job', arguments: {action: 'join', conversationId: convId, jobId: started.jobId}});
   send(undefined, 'notifications/cancelled', {requestId: 5});
   assert.equal(JSON.parse((await read()).result.content[0].text).status, 'running');
   assert.equal(pending.get('job-one')?.signal.aborted, false);
@@ -391,13 +395,22 @@ test('MCP async jobs support bounded wait, non-destructive wait cancel, job canc
   assert.equal(done.result.answer, 'secret-answer-body');
   assert.equal(done.result.sessionId, sid);
 
-  send(7, 'tools/call', {name: 'codex_job', arguments: {action: 'list'}});
+  send(7, 'tools/call', {name: 'codex_job', arguments: {action: 'list', conversationId: convId}});
   const listedRaw = (await read()).result.content[0].text;
   assert.doesNotMatch(listedRaw, /secret-answer-body|job-one/);
   const listed = JSON.parse(listedRaw);
+  assert.equal(listed.scopedByConversation, true);
   assert.equal(listed.jobs.length, 1);
-  assert.equal(listed.jobs[0].jobId, started.jobId);
+  assert.equal(listed.jobs[0].jobId, undefined);
   assert.equal(listed.jobs[0].resultStatus, 'ok');
+  send(12, 'tools/call', {name: 'codex_job', arguments: {action: 'list'}});
+  const unscoped = JSON.parse((await read()).result.content[0].text);
+  assert.equal(unscoped.scopedByConversation, false);
+  assert.equal(unscoped.jobs.length, 1);
+  assert.equal(unscoped.jobs[0].jobId, undefined);
+  assert.equal(unscoped.jobs[0].sessionId, undefined);
+  assert.equal(unscoped.jobs[0].runId, undefined);
+  assert.match(unscoped.hint, /conversationId/);
 
   // Unknown jobId returns job_not_found with isError=true
   send(8, 'tools/call', {name: 'codex_job', arguments: {action: 'status', jobId: randomUUID()}});
@@ -408,7 +421,7 @@ test('MCP async jobs support bounded wait, non-destructive wait cancel, job canc
   // Cancel running job via codex_job(action: 'cancel')
   send(9, 'tools/call', {name: 'ask_codex', arguments: {requestKey:randomUUID(),conversationId:convId,input: 'job-two', async: true, initialWaitMs:0, timeoutMs: 30000}});
   const second = JSON.parse((await read()).result.content[0].text);
-  send(10, 'tools/call', {name: 'codex_job', arguments: {action: 'cancel', jobId: second.jobId}});
+  send(10, 'tools/call', {name: 'codex_job', arguments: {action: 'cancel', conversationId: convId, jobId: second.jobId}});
   const cancelled = JSON.parse((await read()).result.content[0].text);
   assert.equal(pending.get('job-two')?.signal.aborted, true);
   assert.equal(cancelled.status, 'done');
@@ -435,12 +448,13 @@ test('Codex MCP surface supports symmetric ask_agy async jobs via agy_job', asyn
     input.write(JSON.stringify({jsonrpc: '2.0', id, method, params}) + '\n');
   const read = async () => JSON.parse((await responses.next()).value);
 
-  send(1, 'tools/call', {name: 'ask_agy', arguments: {requestKey:randomUUID(),conversationId:randomUUID(),input: 'analyze module', async: true, initialWaitMs:0}});
+  const convId = randomUUID();
+  send(1, 'tools/call', {name: 'ask_agy', arguments: {requestKey:randomUUID(),conversationId:convId,input: 'analyze module', async: true, initialWaitMs:0}});
   const started = JSON.parse((await read()).result.content[0].text);
   assert.equal(started.status, 'running');
   assert.equal(started.provider, 'agy');
-  assert.deepEqual(started.nextAction,{tool:'agy_job',arguments:{action:'wait',jobId:started.jobId,waitMs:290000}});
-  send(2, 'tools/call', {name: 'agy_job', arguments: {action: 'join', jobId: started.jobId}});
+  assert.deepEqual(started.nextAction,{tool:'agy_job',arguments:{action:'wait',jobId:started.jobId,conversationId:convId,waitMs:290000}});
+  send(2, 'tools/call', {name: 'agy_job', arguments: {action: 'join', conversationId: convId, jobId: started.jobId}});
   const done = JSON.parse((await read()).result.content[0].text);
   assert.equal(done.status, 'done');
   assert.equal(done.result.answer, 'from-agy');
@@ -482,4 +496,129 @@ test('a lost response, another worker and a restart never dispatch the same key 
   assert.equal(mgr.start('agy', 'ask', 1000, async () => ({status: 'ok', answer: 'from-agy'}), sharedKey, 'sig').status, 'running');
   assert.equal((await mgr.handle({action: 'join', jobId: sharedKey}, 'codex')).result.answer, 'from-codex');
   assert.equal((await mgr.handle({action: 'join', jobId: sharedKey}, 'agy')).result.answer, 'from-agy');
+});
+
+test('shared MCP process isolates jobs by conversationId, offers per-conversation dashboard links, and scopes readOnlyHint', async t => {
+  for (const client of ['antigravity', 'codex'] as const) {
+    const state = await fs.mkdtemp(path.join(os.tmpdir(), `bridge-shared-${client}-`));
+    const input = new PassThrough(), output = new PassThrough();
+    const pending = new Map<string, {resolve: (value: any) => void; signal: AbortSignal}>();
+    t.after(async () => {
+      for (const item of pending.values()) item.resolve({status: 'cancelled'});
+      input.end();
+      output.end();
+      await fs.rm(state, {recursive: true, force: true});
+    });
+    const askTool = client === 'codex' ? 'ask_agy' : 'ask_codex';
+    const jobTool = client === 'codex' ? 'agy_job' : 'codex_job';
+    serve(input, output, async (req, signal) => {
+      if (req.input.startsWith('hold-')) {
+        return await new Promise(resolve => {
+          pending.set(req.input, {resolve, signal});
+          signal.addEventListener('abort', () => resolve({status: 'cancelled'}), {once: true});
+        });
+      }
+      return {status: 'ok', answer: 'ans:' + req.input, sessionId: randomUUID(), runId: randomUUID()};
+    }, async () => ({status: 'ok'}), client, state);
+    const responses = createInterface({input: output})[Symbol.asyncIterator]();
+    let id = 0;
+    const rpc = async (method: string, params: unknown) => {
+      input.write(JSON.stringify({jsonrpc: '2.0', id: ++id, method, params}) + '\n');
+      return JSON.parse((await responses.next()).value);
+    };
+    const call = async (name: string, args: unknown) => JSON.parse((await rpc('tools/call', {name, arguments: args})).result.content[0].text);
+
+    // Starting the dashboard and issuing launch tickets have side effects.
+    const tools = (await rpc('tools/list', {})).result.tools;
+    const dashTool = tools.find((tool: any) => tool.name === 'open_dashboard');
+    assert.equal(dashTool.annotations, undefined);
+    for (const tool of tools.filter((t: any) => t.name !== 'open_dashboard')) {
+      assert.notEqual(tool.annotations?.readOnlyHint, true);
+    }
+
+    const convA = randomUUID(), convB = randomUUID();
+    const jobA = await call(askTool, {requestKey: randomUUID(), conversationId: convA, projectDir: state, paths: ['a.txt'], input: 'hold-A', async: true, initialWaitMs: 0});
+    assert.equal(jobA.status, 'running');
+    assert.ok(jobA.dashboard?.url);
+    // Second call in convA does not re-offer dashboard; first project call in convB DOES get its own dashboard offer.
+    const a2 = await call(askTool, {requestKey: randomUUID(), conversationId: convA, projectDir: state, paths: ['a.txt'], input: 'fast-A'});
+    assert.equal(a2.dashboard, undefined);
+    const b1 = await call(askTool, {requestKey: randomUUID(), conversationId: convB, projectDir: state, paths: ['a.txt'], input: 'fast-B'});
+    assert.ok(b1.dashboard?.url);
+
+    // Unscoped list hides jobIds; scoped lists also hide IDs even if another conversation UUID is known.
+    const unscoped = await call(jobTool, {action: 'list'});
+    assert.equal(unscoped.scopedByConversation, false);
+    assert.equal(unscoped.jobs.length, 3);
+    assert.ok(unscoped.jobs.every((item: any) => item.jobId === undefined && item.sessionId === undefined && item.runId === undefined));
+    const listA = await call(jobTool, {action: 'list', conversationId: convA});
+    assert.equal(listA.jobs.length, 2);
+    const listB = await call(jobTool, {action: 'list', conversationId: convB});
+    assert.equal(listB.jobs.length, 1);
+    assert.ok([...listA.jobs,...listB.jobs].every(item => !item.jobId && !item.sessionId && !item.runId));
+    assert.equal(jobA.nextAction.arguments.conversationId, convA);
+    const provider = client === 'codex' ? 'agy' : 'codex';
+    const restarted = new JobManager(state);
+    for (const conversationId of [undefined, convB]) {
+      for (const action of ['status','wait','join','cancel'] as const) {
+        const query = {action, jobId: jobA.jobId, conversationId};
+        assert.equal((await call(jobTool, query)).status, 'job_not_found');
+        assert.equal((await restarted.handle(query, provider)).status, 'job_not_found');
+      }
+    }
+    assert.equal((await restarted.handle({action:'status',jobId:jobA.jobId,conversationId:convA},provider)).status,'recovery_only');
+
+    // Cross-conversation status/cancel with a mismatched conversationId fails closed without aborting A's job.
+    assert.equal((await call(jobTool, {action: 'status', jobId: jobA.jobId, conversationId: convB})).status, 'job_not_found');
+    assert.equal((await call(jobTool, {action: 'cancel', jobId: jobA.jobId, conversationId: convB})).status, 'job_not_found');
+    assert.equal(pending.get('hold-A')?.signal.aborted, false);
+
+    // Completing jobA allows convA to inspect it, while cross-process recovery still enforces conversationId ownership.
+    pending.get('hold-A')!.resolve({status: 'ok', answer: 'secret-A', sessionId: randomUUID(), runId: randomUUID()});
+    const doneA = await call(jobTool, {action: 'join', jobId: jobA.jobId, conversationId: convA});
+    assert.equal(doneA.result.answer, 'secret-A');
+    assert.equal((await restarted.handle({action:'status',jobId:jobA.jobId}, provider)).status, 'job_not_found');
+    assert.equal((await restarted.handle({action: 'status', jobId: jobA.jobId, conversationId: convB}, provider)).status, 'job_not_found');
+    const recovered = await restarted.handle({action: 'status', jobId: jobA.jobId, conversationId: convA}, provider);
+    assert.equal(recovered.status, 'recovery_only');
+    assert.ok(!('conversationId' in recovered));
+    const file = path.join(state,'requests',provider+'-'+jobA.jobId);
+    await fs.unlink(file);
+    assert.equal(restarted.start(provider,'ask',1000,async () => {throw Error('unexpected replay');},
+      jobA.jobId,'different owner',convB).status,'request_key_conflict');
+    const legacy = randomUUID();
+    await fs.writeFile(path.join(state,'requests',provider+'-'+legacy+'.done'),JSON.stringify({resultStatus:'ok'}));
+    assert.equal((await restarted.handle({action:'status',jobId:legacy},provider)).status,'recovery_only');
+  }
+});
+
+test('direct JobManager UUID case and EEXIST ownership conflicts match MCP semantics', async t => {
+  const state = await fs.mkdtemp(path.join(os.tmpdir(),'agydex-owner-'));
+  t.after(()=>fs.rm(state,{recursive:true,force:true}));
+  for (const provider of ['agy','codex'] as const) {
+    const jobs = new JobManager(state), owner = randomUUID(), key = randomUUID();
+    const query = {jobId:key.toUpperCase(),conversationId:owner.toUpperCase()};
+    const run = async () => ({status:'ok'});
+    jobs.start(provider,'ask',1000,run,key,'signature',owner);
+    assert.equal((await jobs.handle({action:'list',conversationId:query.conversationId},provider)).jobs.length,1);
+    assert.equal((await jobs.handle({action:'join',...query},provider)).status,'done');
+    assert.equal((await new JobManager(state).handle({action:'status',...query},provider)).status,'recovery_only');
+
+    const racing = randomUUID(), file = path.join(state,'requests',provider+'-'+racing);
+    const original = nodeFs.writeFileSync;
+    const mock = t.mock.method(nodeFs,'writeFileSync',(target,data,options)=>{
+      if (target === file) {
+        original(file,data);
+        original(file+'.done',JSON.stringify({conversationId:randomUUID()}));
+      }
+      return original(target,data,options);
+    });
+    try {
+      syncBuiltinESMExports();
+      assert.equal(jobs.start(provider,'ask',1000,run,racing,'signature',owner).status,'request_key_conflict');
+    } finally {
+      mock.mock.restore();
+      syncBuiltinESMExports();
+    }
+  }
 });

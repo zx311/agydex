@@ -18,14 +18,26 @@ const flags = new Set(args.filter(arg => arg.startsWith('-')));
 
 function formatDoctor(report: Awaited<ReturnType<typeof runDoctor>>) {
   const mark = (ok: boolean) => ok ? '[OK]' : '[!!]';
+  const codexCaps = report.codex.compat?.capabilities;
+  const codexExtras = codexCaps ? [
+    codexCaps.execNoSubagents ? 'no-subagents' : '',
+    codexCaps.execWebSearch ? 'web-search' : '',
+    codexCaps.appServerForcedLoginMethod ? 'forced-login' : '',
+    codexCaps.execFork ? 'exec-fork' : ''
+  ].filter(Boolean) : [];
+  const agyCaps = report.agy.compat?.capabilities;
+  const agyExtras = agyCaps ? [
+    agyCaps.noServer ? 'no-server' : '',
+    agyCaps.acpStdio && agyCaps.acpSandbox && agyCaps.acpNoDefaultCustomizations ? 'acp' : agyCaps.acpCommand ? 'acp-unverified' : ''
+  ].filter(Boolean) : [];
   const lines = [
     `AgyDex — Environment Doctor (${report.checkedAt})`,
     `  ${mark(report.node.ok)} Node.js        ${report.node.version} (required ${report.node.required}) — ${report.node.exe}`,
     `  ${mark(report.config.ok)} Config         adapter=${report.config.adapter}${report.config.reason ? ' (' + report.config.reason + ')' : ''}`,
-    `  ${mark(report.codex.found && report.codex.compat?.status === 'verified')} Codex CLI      ${report.codex.found ? `${report.codex.compat?.version ?? 'unknown'} (${report.codex.compat?.status}${report.codex.reason ? ': ' + report.codex.reason : ''})` : `missing (${report.codex.reason})`}`,
-    `  ${mark(report.agy.found && report.agy.compat?.status === 'verified')} Antigravity    ${report.agy.found ? `${report.agy.compat?.version ?? 'unknown'} (${report.agy.compat?.status}${report.agy.reason ? ': ' + report.agy.reason : ''})` : `missing (${report.agy.reason})`}`,
+    `  ${mark(report.codex.found && report.codex.compat?.status === 'verified')} Codex CLI      ${report.codex.found ? `${report.codex.compat?.version ?? 'unknown'} (${report.codex.compat?.status}${report.codex.reason ? ': ' + report.codex.reason : ''})${codexExtras.length ? ` [${codexExtras.join(', ')}]` : ''}` : `missing (${report.codex.reason})`}`,
+    `  ${mark(report.agy.found && report.agy.compat?.status === 'verified')} Antigravity    ${report.agy.found ? `${report.agy.compat?.version ?? 'unknown'} (${report.agy.compat?.status}${report.agy.reason ? ': ' + report.agy.reason : ''})${agyExtras.length ? ` [${agyExtras.join(', ')}]` : ''}` : `missing (${report.agy.reason})`}`,
     `  ${report.git.found ? '[OK]' : '[--]'} Git (optional) ${report.git.found ? (report.git.version || 'found') : 'not installed (optional: only used for Git delta summaries)'}`,
-    `  ${mark(report.plugin.status === 'installed')} AGY Plugin     ${report.plugin.status}${report.plugin.reason ? ` (${report.plugin.reason})` : ''} (${report.plugin.dir})`,
+    `  ${mark(report.plugin.status === 'installed')} AGY Plugin     ${report.plugin.status}${report.plugin.reason ? ` (${report.plugin.reason})` : ''}${report.plugin.timeoutSeconds !== undefined ? ` [timeout=${report.plugin.timeoutSeconds}s]` : ''} (${report.plugin.dir})`,
     `  ${mark(report.codexMcp.registered && report.codexMcp.status === 'configured')} Codex MCP      ${report.codexMcp.status}${report.codexMcp.reason ? ` (${report.codexMcp.reason})` : ''}`,
     `  ${mark(report.lock.status === 'free')} State Lock     ${report.lock.status}${report.lock.pid ? ` (pid ${report.lock.pid})` : ''}`
   ];
@@ -36,6 +48,9 @@ function formatDoctor(report: Awaited<ReturnType<typeof runDoctor>>) {
   if (report.agy.compat?.versionChanged) {
     const c = report.agy.compat.versionChanged;
     lines.push(`  [INFO] Antigravity updated: ${c.from} -> ${c.to} (CLI contract re-verified at ${c.detectedAt})`);
+  }
+  if (report.agy.compat?.advisories?.includes('agy_acp_upgrade_recommended')) {
+    lines.push('  [WARN] Antigravity CLI < 1.6.2: upgrade to >= 1.6.2 for ACP permission precedence (Ask > Allow), useG1Credits enforcement, cross-cwd resume, and stream-close fixes.');
   }
   const nodeIssues = [
     report.plugin.reason ? `AGY Plugin: ${report.plugin.reason}` : '',

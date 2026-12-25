@@ -30,7 +30,7 @@ No tool names or flags to memorize—just state **who does what, what may be edi
 
 - **Flexible delegation with final verification**: The delegator frames goals and acceptance checks, reports progress between steps, and verifies the final result. If the executor hits a quota limit, the delegator can take over within your permissions.
 - **Continuous yet isolated context**: Follow-ups in the same conversation reuse context and read project rules on demand, while switching conversations or access scopes stays strictly isolated.
-- **Background waiting & safe recovery**: Long tasks wait automatically without busy polling, and lost receipts recover by original request key to prevent duplicate runs.
+- **Background waiting & safe recovery**: Long tasks run in the background (up to 20 minutes by default) and wait automatically without busy polling; dropped waits leave running work intact and recover safely without duplicate runs.
 - **Zero-dependency setup**: Requires only Node.js `>= 22.14.0`—no `npm install`, just two commands to check your environment and configure both clients.
 - **Local dashboard**: Inspect full cross-agent transcripts, live running status, model and context usage, settings, and session bindings visually.
 

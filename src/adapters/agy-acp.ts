@@ -1,3 +1,5 @@
+import {acpOptions, supportsNoServer} from '../cli-capabilities.ts';
+import {AdapterLock} from './adapter-lock.ts';
 import path from 'node:path';
 import os from 'node:os';
 import {readFileSync} from 'node:fs';
@@ -21,7 +23,7 @@ export function combinedAgyEffort(model?: string) {
   return model?.match(/-(none|minimal|low|medium|high|xhigh|max)$/)?.[1];
 }
 
-function acpSettings(request: BridgeRequest | undefined) {
+export function acpSettings(request: BridgeRequest | undefined) {
   const mode = agyModeFor(request?.mode ?? 'ask');
   const ask: string[] = [];
   const deny = ['mcp(*)','read_url(*)','execute_url(*)'];
@@ -254,6 +256,8 @@ export class AgyAcpAdapter implements BridgeAdapter {
   private settings?: string;
   private probed = false;
   private supportsLoad = false;
+  private supportsNoServer = false;
+  private readonly lock = new AdapterLock();
 
   constructor(exe: string, options: {
     idleMs?: number;
@@ -266,24 +270,33 @@ export class AgyAcpAdapter implements BridgeAdapter {
     this.connect = options.connect ?? ((...args) => new AcpTransport(...args));
   }
 
-  async prepare(_cwd: string, deadline: number, signal?: AbortSignal, request?: BridgeRequest) {
+  isDead() { return !this.client || this.client.dead; }
+
+  prepare(cwd: string, deadline: number, signal?: AbortSignal, request?: BridgeRequest) {
+    return this.lock.run(deadline, signal, () => this.prepareLocked(cwd, deadline, signal, request));
+  }
+
+  private async prepareLocked(_cwd: string, deadline: number, signal?: AbortSignal, request?: BridgeRequest) {
     const env = {...childEnv('codex>antigravity'), AGY_CLI_DISABLE_AUTO_UPDATE: 'true'};
     const settings = acpSettings(request);
     if (!this.probed) {
       const root = await this.helper(this.exe, ['--help'], '', path.dirname(this.exe), env, Math.min(8000, deadline - Date.now()), signal);
       if (root.reason) throw Error(root.reason);
-      if (root.exitCode || !/--settings\b/.test(root.stdout + '\n' + root.stderr)) throw Error('agy_acp_unavailable');
-      const help = await this.helper(this.exe, ['--settings', settings, 'acp', '--help'], '', path.dirname(this.exe), env, Math.min(8000, deadline - Date.now()), signal);
+      const rootText = root.stdout + '\n' + root.stderr;
+      if (root.exitCode || !/--settings\b/.test(rootText)) throw Error('agy_acp_unavailable');
+      this.supportsNoServer = supportsNoServer(rootText);
+      const help = await this.helper(this.exe, ['--settings', settings, ...(this.supportsNoServer ? ['--no-server'] : []), 'acp', '--help'], '', path.dirname(this.exe), env, Math.min(8000, deadline - Date.now()), signal);
       if (help.reason) throw Error(help.reason);
       const text = help.stdout + '\n' + help.stderr;
-      if (help.exitCode || !text.includes('--stdio') || !text.includes('--sandbox') || !text.includes('--include-default-customizations')) throw Error('agy_acp_unavailable');
+      const flags = acpOptions(text);
+      if (help.exitCode || !flags.acpStdio || !flags.acpSandbox || !flags.acpNoDefaultCustomizations) throw Error('agy_acp_unavailable');
       this.probed = true;
     }
     if (this.settings !== settings) await this.client?.close();
     const fresh = !this.client || this.client.dead;
     if (fresh) {
       this.settings = settings;
-      const args = ['--settings', settings, 'acp', '--stdio', '--sandbox', '--include-default-customizations=false'];
+      const args = ['--settings', settings, ...(this.supportsNoServer ? ['--no-server'] : []), 'acp', '--stdio', '--sandbox', '--include-default-customizations=false'];
       this.client = this.connect(this.exe, args, os.tmpdir(), env);
     }
     const client = this.client!;
@@ -301,7 +314,19 @@ export class AgyAcpAdapter implements BridgeAdapter {
     client.release(this.idleMs);
   }
 
-  async execute(request: ExecRequest, workspace: string, prompt: string, deadline: number, signal?: AbortSignal, onDispatch?: () => void, onSession?: (sessionId: string) => void) {
+  execute(request: ExecRequest, workspace: string, prompt: string, deadline: number, signal?: AbortSignal, onDispatch?: () => void, onSession?: (sessionId: string) => void) {
+    return this.lock.run(deadline, signal, async () => {
+      if (agyModeFor(request.mode) !== 'ro' && request.allowWrite !== true) throw Error('write_consent_required');
+      // Direct users can interleave prepare(A), prepare(B), execute(A).
+      // Restore A's exact policy under the same lock as its prompt.
+      if (this.settings !== acpSettings(request) && this.probed) {
+        await this.prepareLocked(workspace, deadline, signal, request);
+      }
+      return this.executeLocked(request, workspace, prompt, deadline, signal, onDispatch, onSession);
+    });
+  }
+
+  private async executeLocked(request: ExecRequest, workspace: string, prompt: string, deadline: number, signal?: AbortSignal, onDispatch?: () => void, onSession?: (sessionId: string) => void) {
     const client = this.client;
     if (!client || client.dead) throw Error('agy_acp_disconnected');
     const root = request.projectDir ? workspace : '';

@@ -1,3 +1,5 @@
+import {AdapterLock} from '../src/adapters/adapter-lock.ts';
+import {supportsExec, CODEX_REQUIRED_FLAGS, appOptions, acpOptions} from '../src/cli-capabilities.ts';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import * as fs from 'node:fs/promises';
@@ -8,7 +10,7 @@ import {randomUUID} from 'node:crypto';
 import {PassThrough} from 'node:stream';
 import {createInterface} from 'node:readline';
 import {delegate, session, validate} from '../src/bridge.ts';
-import {isWindowsSandboxSetupError} from '../src/adapters/windows-sandbox.ts';
+import {isWindowsSandboxSetupError,rawSandboxSetupError} from '../src/adapters/windows-sandbox.ts';
 import {invocation, parse, createExecAdapter} from '../src/adapters/codex-exec.ts';
 import {childEnv, run, preflight} from '../src/runner.ts';
 import {bindingKey, withLock} from '../src/state.ts';
@@ -22,6 +24,7 @@ import './agy.test.ts';
 import './phase6.test.ts';
 import './instructions.test.ts';
 import './jobs.test.ts';
+import './mcp-tasks.test.ts';
 import './release.test.ts';
 
 async function fixture(t) {
@@ -346,14 +349,50 @@ test('discover most recent installed executable when a pinned version disappears
 
 test('exec selects supported CLI flags and recognizes explicit MXC launch failures', () => {
   const request = {mode:'ask' as const,input:'x',effort:'high'};
-  const flags = {effort:true,noReadMemories:true};
+  const flags = {effort:true,noReadMemories:true,noSubagents:true,webSearch:true,fork:true};
   const current = invocation(request,process.cwd(),'x',flags).args;
   assert.equal(current[current.indexOf('--effort')+1],'high');
   assert.ok(current.includes('--no-read-memories'));
-  assert.ok(!invocation({...request,sessionId:randomUUID()},process.cwd(),'x',flags).args.includes('--no-read-memories'));
+  assert.ok(current.includes('--no-subagents'));
+  assert.equal(current[current.indexOf('--web-search')+1],'disabled');
+  const resumed = invocation({...request,sessionId:randomUUID()},process.cwd(),'x',flags).args;
+  assert.ok(!resumed.includes('--no-read-memories'));
+  assert.ok(!resumed.includes('--no-subagents'));
+  assert.equal(resumed[resumed.indexOf('--web-search')+1],'disabled');
   assert.ok(invocation(request,process.cwd(),'x').args.includes('model_reasoning_effort="high"'));
   assert.equal(isWindowsSandboxSetupError('MXC launcher: CreateProcessSecurityEnvironment failed'),true);
+  assert.equal(isWindowsSandboxSetupError('MXC launcher: failed to launch container (exit code 71)'),true);
+  assert.equal(isWindowsSandboxSetupError('wxc-exec.exe failed: sandbox environment denied'),true);
+  assert.equal(isWindowsSandboxSetupError('CreateProcessSecurityEnvironment error 5'),true);
   assert.equal(isWindowsSandboxSetupError('exit code 1000001'),false);
+  for (const text of ['wxc-exec.exe sandbox ready', 'MXC launcher: exited with code 0',
+      'CreateProcessSecurityEnvironment returned 0', 'wxc-exec.exe --sandbox',
+      'CreateProcessSecurityEnvironment error 0', 'MXC launcher: ready\nunrelated error']) {
+    assert.equal(isWindowsSandboxSetupError(text),false,text);
+  }
+  assert.equal(isWindowsSandboxSetupError('MXC launcher: exited with code 71'),true);
+  assert.ok(invocation(request,process.cwd(),'x').args.includes('web_search="disabled"'));
+  assert.ok(resumed.includes('memories.use_memories=false'));
+  // Fatal standalone error JSONL events fail the turn while warnings stay non-fatal.
+  const fatalLine = JSON.stringify({type:'error',message:'rate limit exceeded 429'});
+  assert.equal(parse({stdout:fatalLine+'\n',stderr:'',exitCode:0}).status,'quota');
+  const warnAndOk = [
+    JSON.stringify({type:'thread.started',thread_id:randomUUID()}),
+    JSON.stringify({type:'error',severity:'warning',message:'deprecated -c flag'}),
+    JSON.stringify({type:'item.completed',item:{type:'agent_message',text:JSON.stringify({taskStatus:'completed',answer:'ok',testsRun:[],untested:[]})}}),
+    JSON.stringify({type:'turn.completed'})
+  ].join('\n');
+  assert.equal(parse({stdout:warnAndOk,stderr:'',exitCode:0}).status,'ok');
+  const retry = JSON.stringify({type:'error',message:'Reconnecting... 1/5'}) + '\n' + warnAndOk;
+  const success = parse({stdout:retry,stderr:'',exitCode:0});
+  assert.equal(success.status,'ok');
+  assert.equal(success.answer,'ok');
+  assert.equal(parse({stdout:retry,stderr:'',exitCode:1}).status,'connection_error');
+  const fatal = JSON.stringify({type:'error',severity:'fatal',message:'quota exceeded'});
+  assert.equal(parse({stdout:fatal+'\n'+retry,stderr:'',exitCode:0}).status,'quota');
+  assert.equal(parse({stdout:retry+'\n'+fatalLine,stderr:'',exitCode:0}).status,'quota');
+  const failed = JSON.stringify({type:'turn.failed',error:{message:'quota exceeded'}});
+  assert.equal(parse({stdout:failed+'\n'+retry,stderr:'',exitCode:0}).status,'quota');
 });
 
 test('exec adapter runs a synthetic CLI over stdin and parses the protocol on resume', async t => {
@@ -742,4 +781,48 @@ test('Phase 1-2 security, scoped locking, reviewBase deleted/dotdir diffs, authM
   assert.equal(outcomeSchema.additionalProperties, false);
   assert.deepEqual([...outcomeSchema.required].sort(), Object.keys(outcomeSchema.properties).sort());
   assert.deepEqual([...outcomeSchema.required].sort(), ['answer','taskStatus','testsRun','untested']);
+});
+
+test('cancelled and expired adapter waiters never enter or unblock the next caller early', async () => {
+  const lock = new AdapterLock();
+  const held = Promise.withResolvers<void>();
+  const controller = new AbortController();
+  const deadline = Date.now() + 3000;
+  const order: string[] = [];
+  const first = lock.run(deadline,undefined,async () => { order.push('first'); await held.promise; });
+  const cancelled = lock.run(deadline,controller.signal,async () => order.push('cancelled'));
+  const expired = lock.run(Date.now()-1,undefined,async () => order.push('expired'));
+  const last = lock.run(deadline,undefined,async () => order.push('last'));
+  controller.abort();
+  await Promise.all([assert.rejects(cancelled,/cancelled/),assert.rejects(expired,/timed_out/)]);
+  assert.deepEqual(order,['first']);
+  held.resolve();
+  await Promise.all([first,last]);
+  assert.deepEqual(order,['first','last']);
+});
+
+test('CLI option probes require exact names and retain legacy stdio transport', () => {
+  assert.equal(supportsExec(CODEX_REQUIRED_FLAGS.join(' ').replace('--json','--json-schema')),false);
+  assert.equal(appOptions('--listen stdio://').available,true);
+  assert.equal(appOptions('--stdio-extra').available,false);
+  assert.equal(acpOptions('--sandbox-policy').acpSandbox,false);
+});
+
+test('sandbox diagnostics honor command metadata over quoted exit codes', () => {
+  const diagnostic = 'ShellExecuteExW failed to launch setup helper';
+  assert.equal(rawSandboxSetupError('Exit code: 1\nOutput:\nExit code: 0\n'+diagnostic),true);
+  assert.equal(rawSandboxSetupError('Exit code: 0\nOutput:\nExit code: 1\n'+diagnostic),false);
+  assert.equal(rawSandboxSetupError([{text:'Exit code: 0'},{text:diagnostic}]),false);
+  assert.equal(rawSandboxSetupError('Error:\r\n'+diagnostic),true);
+  assert.equal(rawSandboxSetupError('Output:\nExit code: 1\n'+diagnostic),false);
+  for (const code of ['-1073741515','0xC0000135','71','-1']) {
+    assert.equal(isWindowsSandboxSetupError('MXC launcher: exited with code '+code),true);
+    assert.equal(isWindowsSandboxSetupError('wxc-exec.exe exit code: '+code),true);
+    assert.equal(rawSandboxSetupError('Wall time: 1s\nProcess exited with code '+code+'\n'+diagnostic),true);
+    assert.equal(isWindowsSandboxSetupError('exit code: '+code),false);
+  }
+  for (const code of ['0','-0','0x0','0x00000000']) {
+    assert.equal(isWindowsSandboxSetupError('MXC launcher: exit code: '+code),false);
+    assert.equal(rawSandboxSetupError('Exit code: '+code+'\n'+diagnostic),false);
+  }
 });

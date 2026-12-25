@@ -1,5 +1,6 @@
 export const codexContextArgs = [
   '--disable','multi_agent',
+  '-c','memories.use_memories=false',
   '-c','features.multi_agent_v2=false',
   '-c','agents.enabled=false',
   '-c','features.apps=false',

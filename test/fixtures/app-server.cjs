@@ -52,6 +52,14 @@ readline.createInterface({input:process.stdin}).on('line',line => {
       }
       return reply({turn:{id:turnId}});
     }
+    if (input.includes('sandbox-source-read')) {
+      event('rawResponseItem/completed',{...ids,item:{type:'function_call_output',
+        output:'Exit code: 0\nOutput:\nMXC launcher: failed to launch container'}});
+    }
+    if (input.includes('sandbox-turn-failure')) {
+      reply({turn:{id:turnId}});
+      return event('turn/completed',{threadId,turn:{id:turnId,status:'failed',error:{message:'MXC launcher: failed to launch container'}}});
+    }
     if (input.includes('one-command')) {
       event('item/started',{...ids,item:{id:'cmd-1',type:'commandExecution'}});
       event('item/completed',{...ids,item:{id:'cmd-1',type:'commandExecution',exitCode:0,status:'completed'}});

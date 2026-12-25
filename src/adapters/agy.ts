@@ -271,12 +271,14 @@ export function parseAgy(result, expectedSession?: string) {
 
 export function createAgyAdapter(exe: string, state: string, invoke = run): BridgeAdapter {
   let supportsDisableSlash = false;
+  let supportsNoServer = false;
   return {
     name:'agy',
     async prepare(_workspace,deadline,signal) {
       const compat = await verifyAgyCompat(exe,path.dirname(exe),deadline,state,signal,invoke,false);
       if (compat.status !== 'verified') throw Error(compat.reason ?? 'agy_policy_unconfirmed');
       supportsDisableSlash = !!compat.capabilities?.disableSlashCommands;
+      supportsNoServer = !!compat.capabilities?.noServer;
     },
     async execute(request: ExecRequest, workspace, prompt, deadline, signal, onDispatch, onSession) {
       const guardMode = agyModeFor(request.mode);
@@ -296,6 +298,7 @@ export function createAgyAdapter(exe: string, state: string, invoke = run): Brid
       if (path.relative(tmp,await fs.realpath(tmp))) throw Error('agy_profile_invalid');
       const settings = policy(root,guardMode);
       const args = ['--add-dir',cwd,...(guardMode !== 'ro' && root ? ['--add-dir',root] : []),
+        ...(supportsNoServer ? ['--no-server'] : []),
         '--agent',spec.name,'--mode',spec.cliMode,'--sandbox',
         ...(supportsDisableSlash ? ['--disable-slash-commands'] : []),
         '--settings',JSON.stringify(settings),'--input-format','stream-json','--output-format','stream-json',

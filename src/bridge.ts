@@ -283,10 +283,11 @@ export async function delegate(r: BridgeRequest, signal?: AbortSignal, runtime: 
       const fixed = runtime.adapter;
       const exe = fixed || (reverse ? runtime.agyAdapters : runtime.adapters) ? undefined : (reverse ? await findAgy(config) : await findCodex(config));
       const probeDir = scratch ? state : root || state;
-      let selected = fixed ? {adapter:fixed,fallbackReason:undefined} :
+      let selected: {adapter: BridgeAdapter; fallbackReason?: string; release?: () => Promise<void>} = fixed ? {adapter:fixed,fallbackReason:undefined} :
         reverse
           ? await selectAgyAdapter(config, exe!, state, probeDir, deadline, signal, runtime.agyAdapters, r)
           : await selectAdapter(config,exe!,scope !== 'ro',probeDir,deadline,signal,requiresApp,runtime.adapters,resumeHome);
+      try {
       if (fixed) await fixed.prepare?.(probeDir,deadline,signal,r);
       if (requiresApp && selected.adapter.name !== 'app-server') throw Error('app_server_required');
       if (signal?.aborted || Date.now() >= deadline) throw Error(signal?.aborted ? 'cancelled' : 'timed_out');
@@ -377,11 +378,13 @@ export async function delegate(r: BridgeRequest, signal?: AbortSignal, runtime: 
             // Only a missing RPC on a new session is safe to retry through guarded print.
             if (!(error instanceof UnsupportedAcpConfig) || (!exe && !runtime.agyAdapters) || !isNewSession ||
                 selected.adapter.name !== 'agy-acp' || (config.agyAdapter ?? 'auto') !== 'auto') throw error;
+            await selected.release?.();
             selected = {adapter:runtime.agyAdapters?.print ?? createAgyAdapter(exe!, state), fallbackReason:error.message};
           } else {
             if (requiresApp || (resumeHome && path.relative(resumeHome,defaultHome)) ||
                 (!exe && !runtime.adapters) || (config.adapter ?? 'auto') !== 'auto' ||
                 selected.adapter.name !== 'app-server' || !/^app_server_/.test(error.message)) throw error;
+            await selected.release?.();
             selected = {adapter:runtime.adapters?.exec ?? createExecAdapter(exe!, undefined, config.codexAuthMode ?? 'chatgpt'),fallbackReason:error.message};
           }
           adapterName = selected.adapter.name;
@@ -450,6 +453,9 @@ export async function delegate(r: BridgeRequest, signal?: AbortSignal, runtime: 
           ...(gitStatusTotal! > gitStatus!.length ? {gitStatusTruncated: true, gitStatusTotal} : {}),
           changedFiles: observedPaths(before,after)
         } : {})};
+      } finally {
+        await selected.release?.();
+      }
     },runtime.waitForLock ? {deadline,signal} : undefined, lockScope);
   } catch (error) {
     if (newScratch && !dispatched) {

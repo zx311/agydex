@@ -1,3 +1,4 @@
+import {execOptions, supportsExec} from './cli-capabilities.ts';
 import { spawn, type ChildProcess } from 'node:child_process';
 import path from 'node:path';
 import {stat} from 'node:fs/promises';
@@ -136,6 +137,9 @@ export function failure(message: string) {
 export interface ExecFlags {
   effort: boolean;
   noReadMemories: boolean;
+  noSubagents?: boolean;
+  webSearch?: boolean;
+  fork?: boolean;
 }
 const probes = new Map<string, {mtime: number; until: number; flags: ExecFlags}>();
 export async function preflight(exe: string, cwd: string, deadline: number, signal?: AbortSignal, invoke = run, authMode: 'chatgpt' | 'any' = 'chatgpt') {
@@ -153,12 +157,9 @@ export async function preflight(exe: string, cwd: string, deadline: number, sign
   if (auth.exitCode !== 0 || !authPattern.test(auth.stdout + '\n' + auth.stderr))
     throw Error('chatgpt_login_required');
   const help = await probe(['exec', '--help']);
-  const required = ['--sandbox','--ignore-user-config','--ignore-rules','--json','--output-schema','--ephemeral'];
-  if (help.exitCode !== 0 || required.some(flag => !(help.stdout + help.stderr).includes(flag)))
-    throw Error('unsupported_cli');
   const text = help.stdout + '\n' + help.stderr;
-  const flags = {effort: /(?:^|\s)--effort(?:\s|=|$)/.test(text),
-    noReadMemories: /(?:^|\s)--no-read-memories(?:\s|$)/.test(text)};
+  if (help.exitCode !== 0 || !supportsExec(text)) throw Error('unsupported_cli');
+  const flags = execOptions(text);
   probes.set(cacheKey, {mtime: mtimeMs, until: Date.now() + 60000, flags});
   return flags;
 }

@@ -1503,21 +1503,37 @@
             alerts.append(el('div', {class: 'banner warn'},
               el('span', {text: `检测到不稳定或失效的 Node 启动路径：${nodeWarnings.join('；')}。请重新运行 setup init 固化当前 Node 22+ 真实路径并重启宿主。`})));
           }
+          if (data.agy?.compat?.advisories?.includes('agy_acp_upgrade_recommended')) {
+            alerts.append(el('div', {class: 'banner warn'},
+              el('span', {text: '当前 Antigravity CLI 低于 1.6.2，建议升级至 1.6.2+ 以获得 ACP 权限优先级（Ask > Allow）、useG1Credits 生效、跨目录续聊与流关闭修复。'})));
+          }
+          const codexCaps = data.codex?.compat?.capabilities || {};
+          const codexExtra = [
+            codexCaps.execNoSubagents ? 'no-subagents' : '',
+            codexCaps.execWebSearch ? 'web-search' : '',
+            codexCaps.appServerForcedLoginMethod ? 'forced-login' : '',
+            codexCaps.execFork ? 'exec-fork' : ''
+          ].filter(Boolean);
+          const agyCaps = data.agy?.compat?.capabilities || {};
+          const agyExtra = [
+            agyCaps.noServer ? 'no-server' : '',
+            agyCaps.acpStdio && agyCaps.acpSandbox && agyCaps.acpNoDefaultCustomizations ? 'ACP就绪' : agyCaps.acpCommand ? 'ACP未确认' : ''
+          ].filter(Boolean);
           const items = [
             ['Node.js', data.node.ok ? badge('正常', 'ok') : badge('版本过低', 'err'), `${data.node.version}（要求 ${data.node.required}） · ${data.node.exe}`],
             ['配置文件', data.config.ok ? badge('正常', 'ok') : badge('异常', 'err'), `adapter=${data.config.adapter}${data.config.reason ? ' · ' + data.config.reason : ''}`],
             ['Codex CLI',
               data.codex.found && data.codex.compat?.status === 'verified' ? badge('已验证', 'ok') : badge(data.codex.reason || '未就绪', 'err'),
-              data.codex.found ? `${data.codex.compat?.version || 'unknown'} · ChatGPT=${data.codex.compat?.capabilities?.chatgptLogin ? '已登录' : '未登录'} · app-server隔离参数=${data.codex.compat?.capabilities?.appServerIgnoreConfig ? '支持' : '缺失'} · ${data.codex.compat?.exe || ''}` : (data.codex.reason || '未找到 codex.exe')],
+              data.codex.found ? `${data.codex.compat?.version || 'unknown'} · ChatGPT=${codexCaps.chatgptLogin ? '已登录' : '未登录'} · app-server隔离参数=${codexCaps.appServerIgnoreConfig ? '支持' : '缺失'}${codexExtra.length ? ' · ' + codexExtra.join('/') : ''} · ${data.codex.compat?.exe || ''}` : (data.codex.reason || '未找到 codex.exe')],
             ['Antigravity CLI',
               data.agy.found && data.agy.compat?.status === 'verified' ? badge('已验证', 'ok') : badge(data.agy.reason || '未找到', 'warn'),
-              data.agy.found ? `${data.agy.compat?.version || 'unknown'} · 必需参数=${data.agy.compat?.capabilities?.requiredFlags ? '完整' : '缺失'} · ${data.agy.compat?.exe || ''}` : '当前进程环境未发现 agy.exe（仅影响 Codex → AGY 委派）'],
+              data.agy.found ? `${data.agy.compat?.version || 'unknown'} · 必需参数=${agyCaps.requiredFlags ? '完整' : '缺失'}${agyExtra.length ? ' · ' + agyExtra.join('/') : ''} · ${data.agy.compat?.exe || ''}` : '当前进程环境未发现 agy.exe（仅影响 Codex → AGY 委派）'],
             ['Git（可选增强）',
               data.git.found ? badge('可用', 'ok') : badge('可选未装', ''),
               data.git.found ? `${data.git.version || 'found'} · 仅用于 Git 仓库续聊增量变化摘要 · ${data.git.exe}` : '可选功能：仅用于 Git 仓库续聊增量变化与直写改动清单，未安装不影响正常使用'],
             ['Antigravity Plugin',
               data.plugin.status === 'installed' ? badge('已安装', 'ok') : badge(data.plugin.reason || data.plugin.status, 'warn'),
-              [data.plugin.dir, data.plugin.command].filter(Boolean).join(' · ')],
+              [data.plugin.dir, data.plugin.timeoutSeconds !== undefined ? `timeoutSeconds=${data.plugin.timeoutSeconds}s` : '', data.plugin.command].filter(Boolean).join(' · ')],
             ['Codex MCP 注册',
               data.codexMcp.registered && data.codexMcp.status === 'configured' ? badge('已注册', 'ok') : badge(data.codexMcp.reason || data.codexMcp.status, 'warn'),
               data.codexMcp.command || '运行 node setup.mjs init 可自动注册'],

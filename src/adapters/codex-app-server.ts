@@ -1,10 +1,12 @@
+import {appOptions} from '../cli-capabilities.ts';
+import {AdapterLock} from './adapter-lock.ts';
 import path from 'node:path';
 import os from 'node:os';
 import * as fs from 'node:fs/promises';
 import {childEnv, run, failure} from '../runner.ts';
 import {AppTransport} from './app-transport.ts';
 import {codexContextArgs} from './codex-options.ts';
-import {isWindowsSandboxSetupError, windowsSandboxSetupFailed} from './windows-sandbox.ts';
+import {isWindowsSandboxSetupError, rawSandboxSetupError, windowsSandboxSetupFailed} from './windows-sandbox.ts';
 import {hasBlockingCodexConfig} from '../codex-home.ts';
 import type {CodexAdapter, ExecRequest} from './types.ts';
 
@@ -52,7 +54,8 @@ export class AppServerAdapter implements CodexAdapter {
   private helper: typeof run;
   private connect: (exe: string, args: string[], cwd: string, env: NodeJS.ProcessEnv) => AppTransport;
   private client?: AppTransport;
-  private flags?: {ignoreConfig:boolean; ignoreRules:boolean; stdio:boolean};
+  private flags?: {ignoreConfig:boolean; ignoreRules:boolean; stdio:boolean; forcedLoginMethod:boolean};
+  private readonly lock = new AdapterLock();
   constructor(exe: string, write: boolean, options: {
     home?: string; authMode?: 'chatgpt' | 'any'; idleMs?: number; probe?: typeof run; connect?: AppServerAdapter['connect']
   } = {}) {
@@ -65,14 +68,21 @@ export class AppServerAdapter implements CodexAdapter {
     this.connect = options.connect ?? ((...args) => new AppTransport(...args));
   }
 
-  async prepare(cwd: string, deadline: number, signal?: AbortSignal) {
+  isDead() { return !this.client || this.client.dead; }
+
+  prepare(cwd: string, deadline: number, signal?: AbortSignal) {
+    return this.lock.run(deadline, signal, () => this.prepareLocked(cwd, deadline, signal));
+  }
+
+  private async prepareLocked(cwd: string, deadline: number, signal?: AbortSignal) {
     const env = {...childEnv('antigravity>codex'),CODEX_HOME:this.home};
     if (!this.flags) {
       const help = await this.helper(this.exe,['app-server','--help'],'',os.tmpdir(),env,Math.min(5000,deadline-Date.now()),signal);
       if (help.reason) throw Error(help.reason);
-      if (help.exitCode || !/--stdio\b|stdio:\/\//.test(help.stdout)) throw Error('unsupported_app_server');
-      this.flags = {ignoreConfig:help.stdout.includes('--ignore-user-config'),ignoreRules:help.stdout.includes('--ignore-rules'),
-        stdio:help.stdout.includes('--stdio')};
+      const helpText = help.stdout + '\n' + help.stderr;
+      const flags = appOptions(helpText);
+      if (help.exitCode || !flags.available) throw Error('unsupported_app_server');
+      this.flags = flags;
     }
     const fresh = !this.client || this.client.dead;
     const startupDir = os.tmpdir();
@@ -80,10 +90,11 @@ export class AppServerAdapter implements CodexAdapter {
     await checkLayers(this.home,workdirs,this.flags.ignoreConfig,this.flags.ignoreRules);
     if (fresh) {
       const args = ['app-server',...(this.flags.stdio ? ['--stdio'] : ['--listen','stdio://']),...codexContextArgs,
-        '-c','model_provider="openai"','-c','approval_policy="never"',
+        '-c','web_search="disabled"','-c','model_provider="openai"','-c','approval_policy="never"',
         '-c','shell_environment_policy.set.AGENT_BRIDGE_CHAIN="antigravity>codex"',
         '-c','sandbox_workspace_write.network_access=false','-c','sandbox_workspace_write.exclude_tmpdir_env_var=true',
         '-c','sandbox_workspace_write.exclude_slash_tmp=true','-c','windows.sandbox="' + (this.write ? 'elevated' : 'unelevated') + '"'];
+      if (this.flags.forcedLoginMethod && this.authMode === 'chatgpt') args.push('--forced-login-method','chatgpt');
       if (this.flags.ignoreConfig) args.push('--ignore-user-config');
       if (this.flags.ignoreRules) args.push('--ignore-rules');
       this.client = this.connect(this.exe,args,startupDir,env);
@@ -111,27 +122,33 @@ export class AppServerAdapter implements CodexAdapter {
     client.release(this.idleMs);
   }
 
-  async listModels(deadline: number) {
-    await this.prepare(os.tmpdir(), deadline);
-    const client = this.client!;
-    try {
-      return await client.bounded(deadline, undefined, async () => {
-        const models = [];
-        let cursor: string | undefined;
-        for (let page = 0; page < 20; page++) {
-          const result = await client.request('model/list', {cursor, limit: 100, includeHidden: false});
-          if (!Array.isArray(result?.data)) throw Error('app_server_protocol_error');
-          models.push(...result.data);
-          if (!result.nextCursor) return models;
-          if (typeof result.nextCursor !== 'string' || cursor === result.nextCursor) break;
-          cursor = result.nextCursor;
-        }
-        throw Error('app_server_protocol_error');
-      });
-    } finally { client.release(this.idleMs); }
+  listModels(deadline: number) {
+    return this.lock.run(deadline, undefined, async () => {
+      await this.prepareLocked(os.tmpdir(), deadline);
+      const client = this.client!;
+      try {
+        return await client.bounded(deadline, undefined, async () => {
+          const models = [];
+          let cursor: string | undefined;
+          for (let page = 0; page < 20; page++) {
+            const result = await client.request('model/list', {cursor, limit: 100, includeHidden: false});
+            if (!Array.isArray(result?.data)) throw Error('app_server_protocol_error');
+            models.push(...result.data);
+            if (!result.nextCursor) return models;
+            if (typeof result.nextCursor !== 'string' || cursor === result.nextCursor) break;
+            cursor = result.nextCursor;
+          }
+          throw Error('app_server_protocol_error');
+        });
+      } finally { client.release(this.idleMs); }
+    });
   }
 
-  async execute(request: ExecRequest, workspace: string, prompt: string, deadline: number, signal?: AbortSignal, onDispatch?: () => void, onSession?: (sessionId: string) => void) {
+  execute(request: ExecRequest, workspace: string, prompt: string, deadline: number, signal?: AbortSignal, onDispatch?: () => void, onSession?: (sessionId: string) => void) {
+    return this.lock.run(deadline, signal, () => this.executeLocked(request, workspace, prompt, deadline, signal, onDispatch, onSession));
+  }
+
+  private async executeLocked(request: ExecRequest, workspace: string, prompt: string, deadline: number, signal?: AbortSignal, onDispatch?: () => void, onSession?: (sessionId: string) => void) {
     const client = this.client;
     if (!client || client.dead) throw Error('app_server_disconnected');
     let submitted = false, tokenUsage;
@@ -153,7 +170,7 @@ export class AppServerAdapter implements CodexAdapter {
           sandbox:this.write ? 'workspace-write' : 'read-only',threadId:request.sessionId,
           ...(method !== 'thread/resume' ? {ephemeral:!!(request.ephemeral || request.fork)} : {}),
           ...(method === 'thread/start' && guardWindowsSetup ? {experimentalRawEvents:true} : {}),
-          config:{project_doc_max_bytes:0,'shell_environment_policy.set.AGENT_BRIDGE_CHAIN':'antigravity>codex'}
+          config:{project_doc_max_bytes:0,web_search:'disabled','memories.use_memories':false,'shell_environment_policy.set.AGENT_BRIDGE_CHAIN':'antigravity>codex'}
         });
         threadId = thread?.thread?.id;
         if (!threadId || !uuid.test(threadId) || request.fork && request.sessionId === threadId ||
@@ -210,8 +227,9 @@ export class AppServerAdapter implements CodexAdapter {
           if (guardWindowsSetup && !setupFailed) {
             const commandFailure = name === 'item/completed' && p.item?.type === 'commandExecution' && p.item.exitCode !== 0;
             const toolOutput = name === 'rawResponseItem/completed' && ['function_call_output','custom_tool_call_output'].includes(p.item?.type);
-            const output = commandFailure ? p.item.aggregatedOutput : toolOutput ? JSON.stringify(p.item.output) : '';
-            if (isWindowsSandboxSetupError(output)) {
+            const turnError = name === 'turn/completed' && p.turn?.status !== 'completed' ? p.turn?.error?.message : '';
+            const output = commandFailure ? p.item.aggregatedOutput : turnError;
+            if (toolOutput ? rawSandboxSetupError(p.item.output) : isWindowsSandboxSetupError(output)) {
               setupFailed = true;
               interrupt();
               finish(undefined);

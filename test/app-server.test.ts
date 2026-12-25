@@ -7,7 +7,7 @@ import {fileURLToPath} from 'node:url';
 import {randomUUID} from 'node:crypto';
 import {AppServerAdapter} from '../src/adapters/codex-app-server.ts';
 import {AppTransport} from '../src/adapters/app-transport.ts';
-import {selectAdapter} from '../src/adapters/select.ts';
+import {closeServers, selectAdapter} from '../src/adapters/select.ts';
 import {delegate,session} from '../src/bridge.ts';
 import {configureAppServerHome, loadConfig, saveConfig} from '../src/config.ts';
 import {authenticateAppServerHome} from '../src/app-server-setup.ts';
@@ -390,4 +390,82 @@ test('CLI project trust entries preserve workspace binding while executable laye
   }
   const binding = await session({action:'status',conversationId:f.conversationId,projectDir:f.cwd,scope:'rw-workspace'},runtime);
   assert.equal(binding.bindings[0].sessionId,first.sessionId);
+});
+
+test('app-server passes --forced-login-method for chatgpt mode and serializes direct concurrent cross-project turns', async t => {
+  const base = await fs.mkdtemp(path.join(os.tmpdir(), 'app-server-concurrent-'));
+  const dirA = path.join(base, 'proj-a'), dirB = path.join(base, 'proj-b');
+  await fs.mkdir(dirA);
+  await fs.mkdir(dirB);
+  const script = fileURLToPath(new URL('./fixtures/app-server.cjs', import.meta.url));
+  const seenArgs: string[][] = [];
+  const makeAdapter = (authMode: 'chatgpt' | 'any') => new AppServerAdapter(process.execPath, false, {
+    home: base, idleMs: 3000, authMode,
+    probe: async () => ({exitCode: 0, reason: '', stdout: '--stdio --forced-login-method <METHOD>', stderr: ''}),
+    connect: (exe, args, dir, env) => {
+      seenArgs.push(args);
+      return new AppTransport(exe, [script, 'ready'], dir, env);
+    }
+  });
+  const chatgptApp = makeAdapter('chatgpt');
+  const anyApp = makeAdapter('any');
+  t.after(async () => {
+    await Promise.allSettled([chatgptApp.close(), anyApp.close()]);
+    await fs.rm(base, {recursive: true, force: true});
+  });
+
+  // Two distinct projects sharing the same AppServerAdapter instance serialize safely without callback overwrite.
+  const state = path.join(base, 'state');
+  const [resA, resB] = await Promise.all([
+    delegate({mode: 'analyze', input: 'one-command', conversationId: randomUUID(), projectDir: dirA}, undefined,
+      {config: {adapter: 'app-server'}, state, adapter: chatgptApp}),
+    delegate({mode: 'analyze', input: 'read', conversationId: randomUUID(), projectDir: dirB}, undefined,
+      {config: {adapter: 'app-server'}, state, adapter: chatgptApp})
+  ]);
+  assert.equal(resA.status, 'ok');
+  assert.equal(resB.status, 'ok');
+  assert.notEqual(resA.sessionId, resB.sessionId);
+  assert.equal(resA.commands?.length, 1);
+  assert.equal(resB.commands?.length, 0);
+  assert.ok(seenArgs[0].includes('--forced-login-method'));
+  assert.equal(seenArgs[0][seenArgs[0].indexOf('--forced-login-method') + 1], 'chatgpt');
+
+  // authMode='any' omits --forced-login-method chatgpt so official API key logins remain valid.
+  await anyApp.prepare(dirA, Date.now() + 8000);
+  assert.ok(!seenArgs[1].includes('--forced-login-method'));
+
+  // Pooled selectAdapter gives concurrent callers distinct instances, reuses warm idle instance sequentially, and closes all on closeServers().
+  const fakeExe = path.join(base, 'codex.exe');
+  await fs.writeFile(fakeExe, 'mock');
+  let created = 0;
+  const createApp = () => {
+    created++;
+    return makeAdapter('chatgpt');
+  };
+  const first = await selectAdapter({adapter: 'app-server', appServerHome: base}, fakeExe, false, dirA, Date.now() + 8000, undefined, false, {createApp});
+  const second = await selectAdapter({adapter: 'app-server', appServerHome: base}, fakeExe, false, dirB, Date.now() + 8000, undefined, false, {createApp});
+  assert.notEqual(first.adapter, second.adapter);
+  assert.equal(created, 2);
+  await first.release?.();
+  await second.release?.();
+  assert.ok(seenArgs[0].includes('web_search="disabled"'));
+  assert.ok(seenArgs[0].includes('memories.use_memories=false'));
+  const otherExe = path.join(base, 'other.exe');
+  await fs.writeFile(otherExe, 'mock');
+  await fs.utimes(otherExe, 10000, 10000);
+  const other = await selectAdapter({adapter:'app-server',appServerHome:base},otherExe,false,dirA,Date.now()+8000,undefined,false,{createApp});
+  await other.release?.();
+  const reused = await selectAdapter({adapter: 'app-server', appServerHome: base}, fakeExe, false, dirA, Date.now() + 8000, undefined, false, {createApp});
+  assert.equal(reused.adapter, first.adapter);
+  assert.equal(created, 3);
+  await closeServers();
+  assert.equal((reused.adapter as AppServerAdapter).isDead(), true);
+  await reused.release?.();
+});
+
+test('app-server distinguishes successful diagnostic reads from failed sandbox turns', {skip:process.platform !== 'win32'}, async t => {
+  const f = await setup(t,true);
+  const options = {mode:'implement',allowWrite:true,writeTarget:'workspace'};
+  assert.equal((await f.ask({...options,input:'sandbox-source-read'})).status,'ok');
+  assert.equal((await f.ask({...options,input:'sandbox-turn-failure'})).status,'windows_sandbox_setup_failed');
 });
