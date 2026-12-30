@@ -1,0 +1,10 @@
+{
+  "name": "agydex-core",
+  "version": "0.2.11",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "engines": {"node": ">=22.14.0"},
+  "exports": "./src/index.ts",
+  "scripts": {"test": "node --experimental-strip-types --test test/bridge.test.ts"}
+}

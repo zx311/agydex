@@ -1,0 +1,36 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "taskStatus": {
+      "type": "string",
+      "enum": [
+        "completed",
+        "partial",
+        "blocked"
+      ]
+    },
+    "answer": {
+      "description": "Complete deliverable or concise work report with key evidence and risks. Avoid repeating test lists.",
+      "type": "string"
+    },
+    "testsRun": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "untested": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    }
+  },
+  "required": [
+    "taskStatus",
+    "answer",
+    "testsRun",
+    "untested"
+  ]
+}

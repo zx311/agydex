@@ -1548,8 +1548,8 @@ test('runDoctor symmetrically validates Codex MCP and AGY Plugin Node paths agai
   t.after(() => { clearCompatCache(); return fs.rm(base, {recursive: true, force: true}); });
   const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
   const state = path.join(base, 'state');
-  const codexExe = path.join(base, 'codex.exe');
-  await fs.writeFile(codexExe, 'mock');
+  const codexExe = path.join(base, process.platform==='win32'?'codex.exe':'codex');
+  await fs.writeFile(codexExe, 'mock',{mode:0o700});
   const configFile = path.join(base, 'config.local.json');
   await fs.writeFile(configFile, JSON.stringify({codex: codexExe, adapter: 'auto'}));
 

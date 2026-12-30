@@ -302,6 +302,7 @@ test('ask_agy supports scratch and workspace write modes with consent, and agy-a
 
   // 2. AGY ACP adapter exercises session/new, session/load, in-process permission guard, and auto fallback.
   const fixtureScript = fileURLToPath(new URL('./fixtures/agy-acp.cjs', import.meta.url));
+  let loads=0;
   const policies = [];
   const acp = new AgyAcpAdapter(process.execPath, {
     idleMs: 250,
@@ -313,13 +314,29 @@ test('ask_agy supports scratch and workspace write modes with consent, and agy-a
       assert.deepEqual(permissions.allow,[]);
       assert.ok(permissions.deny.includes('mcp(*)'));
       policies.push(permissions);
-      return new AcpTransport(exe, [fixtureScript], dir, env);
+      const client=new AcpTransport(exe,[fixtureScript],dir,env);
+      const request=client.request.bind(client);
+      client.request=(method,params)=>{
+        if(method==='session/load')loads++;
+        return request(method,params);
+      };
+      return client;
     }
   });
   t.after(() => acp.close());
   const acpRt = {state, scratch, adapter: acp, config: {agyAdapter: 'acp' as const}};
   const textResult = await delegate({input:'WITH_SUMMARY',ephemeral:true},undefined,acpRt,'agy');
-  assert.match(textResult.answer, /^mode=plan/);
+  assert.match(textResult.answer, /^mode=default/);
+  const readPlan={conversationId:randomUUID(),projectDir:project,paths:['app.ts'],input:'DESIGN',mode:'plan' as const};
+  const planned=await delegate(readPlan,undefined,acpRt,'agy');
+  assert.match(planned.answer,/^mode=plan/);
+  const again=await delegate(readPlan,undefined,acpRt,'agy');
+  assert.equal(again.sessionId,planned.sessionId);
+  assert.equal(loads,0);
+  const back=await delegate({...readPlan,mode:'ask',input:'TRY_VALID_WRITE'},undefined,acpRt,'agy');
+  assert.match(back.answer,/^mode=default;.*approved=false/);
+  assert.equal(back.sessionId,planned.sessionId);
+  assert.equal(loads,1);
   for (const model of ['removed', 'mismatch', 'malformed']) {
     const rejected = await delegate({input:'NO_SEND',ephemeral:true,model},undefined,acpRt,'agy');
     assert.equal(rejected.status, 'agy_model_rejected');
@@ -480,7 +497,7 @@ test('Codex MCP surface exposes only reverse tools and forwards cancellation',as
 test('reverse discovery accepts an explicit native agy executable; recursion check runs before dispatch',async t => {
   const tmp = await fs.mkdtemp(path.join(os.tmpdir(),'agy-discovery-'));
   t.after(()=>fs.rm(tmp,{recursive:true,force:true}));
-  const exe=path.join(tmp,'agy.exe');await fs.writeFile(exe,'mock');
+  const exe=path.join(tmp,process.platform==='win32'?'agy.exe':'agy');await fs.writeFile(exe,'mock',{mode:0o700});
   assert.equal(await findAgy({agy:exe}),await fs.realpath(exe));
   await assert.rejects(findAgy({agy:path.join(tmp,'other.exe')}),/agy_exe_required/);
   const url = new URL('../src/bridge.ts',import.meta.url).href;
@@ -551,7 +568,7 @@ test('agy print and acp pass --no-server when supported and serialize concurrent
     acp.execute(read,projB,'TRY_VALID_WRITE',deadline),
     acp.execute(edit,projA,'TRY_VALID_WRITE',deadline)
   ]);
-  assert.match(denied.answer!, /mode=plan;.*approved=false/);
+  assert.match(denied.answer!, /mode=default;.*approved=false/);
   assert.match(permitted.answer!, /mode=accept-edits;.*approved=true/);
   await assert.rejects(acp.execute({...edit,allowWrite:false},projA,'TRY_VALID_WRITE',deadline),/write_consent_required/);
 

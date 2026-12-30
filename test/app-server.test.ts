@@ -81,8 +81,8 @@ test('app-server setup saves an external home only after ChatGPT login',async t 
 test('app-server home setup honors the configured login mode and platform',async t => {
   const home = await fs.mkdtemp(path.join(os.tmpdir(),'app-home-auth-'));
   t.after(() => fs.rm(home,{recursive:true,force:true}));
-  const codex = path.join(home,'codex.exe');
-  await fs.writeFile(codex,'mock');
+  const codex = path.join(home,process.platform==='win32'?'codex.exe':'codex');
+  await fs.writeFile(codex,'mock',{mode:0o700});
   const calls: string[][] = [];
   let loginExit = 1;
   let auth = 'Logged in using an API key';
@@ -110,8 +110,8 @@ test('app-server home setup honors the configured login mode and platform',async
 test('Windows app-server home setup checks readiness, waits for completion and closes its transport',async t => {
   const home = await fs.mkdtemp(path.join(os.tmpdir(),'app-home-sandbox-'));
   t.after(() => fs.rm(home,{recursive:true,force:true}));
-  const codex = path.join(home,'codex.exe');
-  await fs.writeFile(codex,'mock');
+  const codex = path.join(home,process.platform==='win32'?'codex.exe':'codex');
+  await fs.writeFile(codex,'mock',{mode:0o700});
   const script = fileURLToPath(new URL('./fixtures/app-server.cjs',import.meta.url));
   const cases = [
     {status:'ready'},

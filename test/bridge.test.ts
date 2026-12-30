@@ -328,7 +328,7 @@ test('exec routing, subscription checks, cache hits, expiry and failed probe ret
   assert.equal(parse({stdout:'',stderr:'',exitCode:0}).status,'protocol_error');
 });
 
-test('discover most recent installed executable when a pinned version disappears',async t => {
+test('discover most recent installed executable when a pinned version disappears', {skip:process.platform !== 'win32'},async t => {
   const f = await fixture(t);
   const original = {LOCALAPPDATA:process.env.LOCALAPPDATA,PATH:process.env.PATH,BRIDGE_CODEX_EXE:process.env.BRIDGE_CODEX_EXE};
   t.after(() => {for (const [key,val] of Object.entries(original)) {
@@ -483,6 +483,13 @@ test('timeout and abort terminate the child process tree',async t => {
       const result = await run(process.execPath,['-e',code],'',f.root,childEnv('test'),abort ? 8000 : 1200,controller.signal);
       assert.equal(result.reason,abort ? 'cancelled' : 'timed_out');
       const pid = Number(await fs.readFile(path.join(f.root,'pid'),'utf8'));
+      // Linux can report an exited descendant until its new parent reaps it.
+      const deadline = Date.now() + 1500;
+      while (Date.now() < deadline) {
+        try { process.kill(pid,0); }
+        catch (err) { if (err.code === 'ESRCH') break; throw err; }
+        await new Promise(resolve => setTimeout(resolve,25));
+      }
       assert.throws(() => process.kill(pid,0),{code:'ESRCH'});
       await fs.unlink(path.join(f.root,'pid'));
     } finally {if (timer) clearTimeout(timer);}
